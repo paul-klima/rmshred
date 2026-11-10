@@ -1,6 +1,6 @@
 [package]
 name = "rmshred"
-version = "1.0.0-alpha.2"
+version = "1.0.0-beta.1"
 edition = "2021"
 description = "Robust rm -rf for Linux and Windows: analyzes first, then deletes; overwrites detected secret files"
 license = "MIT OR Apache-2.0"
