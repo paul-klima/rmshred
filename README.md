@@ -1,5 +1,101 @@
 # rmshred
 
-**Robust `rm -rf` for Linux and Windows** that analyzes first, then deletes, and overwrites detected secret files on the way out.
+**Robust `rm -rf` for Linux and Windows.** rmshred analyzes everything below the given paths first and tells you what will happen — including what *cannot* be removed with your current rights, why, and what to do about it. Nothing changes before you confirm. Detected secret files are overwritten before they are deleted, with an honest statement of how effective that is on your storage.
 
-Work in progress — see the [design](docs/design.md).
+> Status: **1.0.0-alpha** — Linux backend complete; Windows backend in progress (see [design](docs/design.md), M2).
+
+## Why
+
+- `rm -rf` on a large tree fails halfway on read-only files, unwritable or unreadable directories, and leaves a half-deleted tree behind. rmshred finds those cases *before* deleting and fixes what it is allowed to fix (your own files and directories).
+- `.git`, `node_modules`, deep build trees, paths longer than `PATH_MAX` / `MAX_PATH`: handled with directory-relative operations; nothing depends on path length.
+- Secrets (SSH/TLS keys, `.env`, credentials, password databases, cloud tokens, …) are recognised by name and content and overwritten like `shred -n 3 -z -u` — everything else is simply deleted, which is fast.
+
+## Usage
+
+```bash
+rmshred build/                  # analyze → summary → confirm → delete
+rmshred --check project/        # analyze only; exit 3 if something is blocked
+rmshred -y old-checkout/        # no prompt (required without a terminal)
+rmshred -rf tmp/                # rm muscle memory: -r is accepted (recursion is always on), -f = --yes + ignore missing
+rmshred --shred-all /mnt/hdd/old   # overwrite every file (downgraded on SSD/CoW unless --shred-all=always)
+rmshred --exclude '*.log' dir/  # keep matching entries (and their parent directories)
+rmshred --plan-out plan.json --check dir/   # machine-readable plan
+```
+
+Example analysis:
+
+```text
+Analyzed repo — 13 entries, 31 B
+
+  delete                 10
+  shred                   2   .env, content: GitHub token (23 B)
+  fix → delete            2   chmod u+rwx on unreadable directory ×1, chmod u+wx on directory ×1
+  opaque                  1   unreadable dirs, made readable first; contents unknown: repo/noread
+
+  ⚠ overwriting 2 file(s) on ext4 on SSD (nvme0n1) is best-effort: SSD: wear levelling may keep old copies; …
+```
+
+| Category | Meaning |
+|---|---|
+| `delete` | removed as-is |
+| `shred` | secret: overwritten (3 random + 1 zero pass, rounded to the block size, only allocated ranges), truncated, renamed, deleted |
+| `fix → delete` | needs a permission change first — only on entries you own, only inside the target, only after confirmation (`--no-fix` to forbid) |
+| `opaque` | an unreadable directory of yours: made readable, then its contents are handled by the same rules |
+| `blocked` | cannot be removed with your rights; listed with reason and remedy. With blocked entries rmshred asks whether to delete the rest; `--partial` says yes non-interactively |
+| `skip` / `kept` | excluded, other filesystem (use `--cross-fs`), or a directory that stays because something inside stays |
+
+## How effective is overwriting?
+
+| Storage | Overwriting | rmshred |
+|---|---|---|
+| HDD with ext4 / XFS / NTFS | effective | overwrites |
+| SSD / NVMe, or unknown (VM disks, RAID, network, overlay) | best-effort: wear levelling may keep old copies | overwrites secrets and warns; `--shred-all` asks |
+| btrfs, ZFS, bcachefs, f2fs, APFS, ReFS, snapshots | ineffective: writes go to new blocks | overwrites secrets and warns; `--shred-all` plainly deletes (unless `=always`) |
+
+For whole disks (e.g. returning a rented server) file-level tools are the wrong level — use `nvme sanitize`, ATA Secure Erase, `blkdiscard`, or a full-device overwrite for HDDs, ideally on an encrypted disk whose key you destroy. See the [design, §9](docs/design.md).
+
+## Safety
+
+- The analysis is read-only — no permission, symlink or file is touched before you confirm.
+- Links (symlinks, junctions) are removed, never followed. FIFOs, sockets and device nodes are removed by name, never opened.
+- Every entry is re-identified (device + inode) before it is touched; anything that changed since the analysis is left alone.
+- Refused targets: `/`, volume roots, system directories and their direct children, your home directory, its ancestors and other users' homes, and paths configured in `[protect]`.
+- No crossing into other filesystems / mount points unless `--cross-fs`.
+- Ctrl-C during analysis exits immediately; during deletion it finishes the current entries and reports what is left (exit 130).
+
+## Exit codes
+
+`0` done · `1` partial (failures, kept entries, missing paths) · `2` error / nothing done · `3` plan incomplete (`--check` with blocked entries, or blocked entries without `--partial`) · `4` declined at the prompt · `130` interrupted
+
+## Configuration
+
+Optional, `~/.config/rmshred/config.toml` (Linux) or `%APPDATA%\rmshred\config.toml` (Windows). Unknown keys are errors; lists only add to the built-in defaults.
+
+```toml
+[secrets]
+patterns = ["*.sqlite", "backup-*.tar"]   # additional secret patterns
+sniff = true                              # content sniffing of small files
+passes = 3                                # random passes before the zero pass
+
+[protect]
+paths = ["/data/archive"]                 # refuse these and their ancestors
+
+[exclude]
+patterns = ["*.keep"]
+```
+
+## Building
+
+Requires a recent stable Rust toolchain.
+
+```bash
+make release        # target/release/rmshred
+make check          # fmt, clippy -D warnings, tests, Windows cross-check
+```
+
+All `make` targets run cargo with `nice -n 10`.
+
+## Documentation
+
+- [Design](docs/design.md) — goals, design, decisions
+- [Git workflow & releases](docs/git-workflow.md)
