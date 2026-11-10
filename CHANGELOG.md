@@ -4,6 +4,9 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added
+- Windows backend (in progress, M2)
+
 ## [1.0.0-alpha.1] — Linux backend
 
 First release.
