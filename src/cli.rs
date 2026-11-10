@@ -1,0 +1,431 @@
+//! Command line and the analyze → confirm → execute flow.
+
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+
+use clap::Parser;
+
+use crate::model::Plan;
+use crate::options::{self, Ctx, Excludes, Options, ShredAll};
+use crate::protect::Protector;
+use crate::report::{self, Sink};
+use crate::secrets::SecretMatcher;
+use crate::summary::{self, Summary};
+use crate::ui::{self, human_bytes, Style};
+use crate::{config, platform, policy};
+
+/// Exit codes (also documented in the README).
+pub mod exit {
+    pub const OK: u8 = 0;
+    /// Some entries could not be removed (failed, blocked with --partial, or missing).
+    pub const PARTIAL: u8 = 1;
+    /// Nothing done: usage error, fatal error, or nothing could be removed.
+    pub const ERROR: u8 = 2;
+    /// `--check` found blocked entries, or blocked entries without --partial.
+    pub const INCOMPLETE: u8 = 3;
+    /// The user declined at the prompt.
+    pub const ABORTED: u8 = 4;
+    pub const INTERRUPTED: u8 = 130;
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "rmshred",
+    version,
+    about = "Robust rm -rf for Linux and Windows: analyzes first, then deletes; overwrites secret files.",
+    long_about = "Robust rm -rf for Linux and Windows.\n\n\
+        rmshred first analyzes everything below the given paths and shows what will happen — \
+        including entries that cannot be removed with your current rights and why. Nothing is \
+        changed before you confirm. Directories are always removed recursively.\n\n\
+        Detected secret files (keys, .env, credentials, …) are overwritten (3 random passes + \
+        1 zero pass, like `shred -n 3 -z -u`) before they are deleted. How effective that is \
+        depends on the storage (HDD: effective; SSD: best-effort; copy-on-write: ineffective) \
+        and is reported per file.",
+    after_help = "Exit codes: 0 done, 1 partial, 2 error, 3 incomplete plan (--check / blocked), \
+        4 declined, 130 interrupted."
+)]
+pub struct Args {
+    /// Files or directories to delete
+    #[arg(required = true, value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Analyze only, change nothing (exit 3 if something would be blocked)
+    #[arg(long, visible_alias = "dry-run")]
+    pub check: bool,
+
+    /// Don't ask for confirmation (required when stdin is not a terminal)
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
+    /// Like --yes, and ignore paths that don't exist (rm -f)
+    #[arg(short = 'f', long)]
+    pub force: bool,
+
+    /// Accepted for rm compatibility; recursion is always on
+    #[arg(short = 'r', short_alias = 'R', long)]
+    pub recursive: bool,
+
+    /// Proceed even if some entries are blocked (default: ask)
+    #[arg(long)]
+    pub partial: bool,
+
+    /// Never change permissions; entries that need a fix become blocked
+    #[arg(long)]
+    pub no_fix: bool,
+
+    /// Windows: never use elevated access or take ownership
+    #[arg(long)]
+    pub no_take_ownership: bool,
+
+    /// Additional secret name pattern (glob, case-insensitive; repeatable)
+    #[arg(long = "secret", value_name = "GLOB")]
+    pub secret: Vec<String>,
+
+    /// No secret detection: plainly delete everything (fastest)
+    #[arg(long)]
+    pub no_secrets: bool,
+
+    /// Detect secrets by name only, never read file contents
+    #[arg(long)]
+    pub no_sniff: bool,
+
+    /// Overwrite EVERY file like a secret. Downgraded to plain delete on
+    /// storage where overwriting doesn't help, unless =always
+    #[arg(long, value_name = "WHEN", num_args = 0..=1, require_equals = true,
+          default_missing_value = "auto", value_parser = ["auto", "always"])]
+    pub shred_all: Option<String>,
+
+    /// Random passes before the final zero pass
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=35))]
+    pub passes: Option<u32>,
+
+    /// Keep matching entries (glob; name, or path suffix if it contains '/')
+    #[arg(long = "exclude", value_name = "GLOB")]
+    pub exclude: Vec<String>,
+
+    /// Descend into other filesystems / mount points
+    #[arg(long)]
+    pub cross_fs: bool,
+
+    /// Number of worker threads (default: number of CPUs)
+    #[arg(short = 'j', long, value_name = "N")]
+    pub jobs: Option<usize>,
+
+    /// List every entry in the analysis and every action during execution
+    #[arg(short, long)]
+    pub verbose: bool,
+
+    /// Only print errors (still asks unless --yes)
+    #[arg(short, long, conflicts_with = "verbose")]
+    pub quiet: bool,
+
+    #[arg(long, value_name = "WHEN", default_value = "auto", value_parser = ["auto", "always", "never"])]
+    pub color: String,
+
+    /// Append a log of every action to FILE (created with mode 0600)
+    #[arg(long, value_name = "FILE")]
+    pub log: Option<PathBuf>,
+
+    /// Write the analysed plan as JSON to FILE
+    #[arg(long, value_name = "FILE")]
+    pub plan_out: Option<PathBuf>,
+
+    /// Config file (default: ~/.config/rmshred/config.toml or %APPDATA%\rmshred\config.toml)
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+}
+
+/// 0 = analysing / prompting (Ctrl-C exits at once, nothing changed),
+/// 1 = executing (first Ctrl-C finishes the current entry).
+static PHASE: AtomicU8 = AtomicU8::new(0);
+
+fn install_signal_handler(flag: Arc<AtomicBool>) {
+    let _ = ctrlc::set_handler(move || {
+        if PHASE.load(Ordering::SeqCst) == 0 {
+            eprintln!("\nInterrupted — nothing was changed.");
+            std::process::exit(exit::INTERRUPTED as i32);
+        }
+        if flag.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "\nInterrupted again — exiting now; the current file may be partially overwritten."
+            );
+            std::process::exit(exit::INTERRUPTED as i32);
+        }
+        eprintln!("\nInterrupting after the current entries… (press Ctrl-C again to exit at once)");
+    });
+}
+
+pub fn run() -> ExitCode {
+    let args = Args::parse();
+    match run_with(args) {
+        Ok(code) => ExitCode::from(code),
+        Err(msg) => {
+            eprintln!("rmshred: {msg}");
+            ExitCode::from(exit::ERROR)
+        }
+    }
+}
+
+fn build_ctx(
+    args: &Args,
+    cfg: &config::Config,
+    interrupted: Arc<AtomicBool>,
+) -> Result<Ctx, String> {
+    let mut secret_patterns = cfg.secrets.patterns.clone();
+    secret_patterns.extend(args.secret.iter().cloned());
+    let mut excludes = cfg.exclude.patterns.clone();
+    excludes.extend(args.exclude.iter().cloned());
+    let passes = args.passes.unwrap_or(cfg.secrets.passes);
+    if !(1..=35).contains(&passes) {
+        return Err(format!("passes must be between 1 and 35 (got {passes})"));
+    }
+    Ok(Ctx {
+        opts: Options {
+            fix: !args.no_fix,
+            take_ownership: !args.no_take_ownership,
+            secrets: !args.no_secrets,
+            sniff: !args.no_sniff && cfg.secrets.sniff,
+            shred_all: match args.shred_all.as_deref() {
+                None => ShredAll::Off,
+                Some("always") => ShredAll::Always,
+                Some(_) => ShredAll::Auto,
+            },
+            passes,
+            cross_fs: args.cross_fs,
+        },
+        secrets: SecretMatcher::new(&secret_patterns, true)
+            .map_err(|e| format!("invalid secret pattern: {e}"))?,
+        excludes: Excludes::new(&excludes).map_err(|e| format!("invalid exclude pattern: {e}"))?,
+        interrupted,
+    })
+}
+
+fn run_with(args: Args) -> Result<u8, String> {
+    let cfg = config::load(args.config.as_deref(), options::default_config_path())?;
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let ctx = build_ctx(&args, &cfg, interrupted.clone())?;
+    install_signal_handler(interrupted);
+    if let Some(j) = args.jobs {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(j.max(1))
+            .build_global()
+            .map_err(|e| e.to_string())?;
+    }
+    let protector = Protector::new(options::home_dir(), &cfg.protect.paths);
+    let style = Style::new(&args.color, std::io::stdout().is_terminal());
+    let assume_yes = args.yes || args.force;
+
+    loop {
+        let mut plan = platform::analyze(&args.paths, &ctx, &protector);
+        policy::apply_shred_all(&mut plan, ctx.opts.shred_all, false);
+
+        let missing_fatal = !plan.missing.is_empty() && !args.force;
+        for m in &plan.missing {
+            if !args.force {
+                eprintln!("rmshred: {}: no such file or directory", m.display());
+            }
+        }
+        if plan.roots.is_empty() {
+            for (p, e) in &plan.root_errors {
+                eprintln!("rmshred: {}: {e}", p.display());
+            }
+            return Ok(if plan.root_errors.is_empty() && !missing_fatal {
+                exit::OK
+            } else {
+                exit::ERROR
+            });
+        }
+
+        let mut s = summary::summarize(&plan);
+        show(&args, &plan, &s, &style)?;
+
+        if args.check {
+            let incomplete = s.blocked_count() > 0 || !plan.root_errors.is_empty() || missing_fatal;
+            return Ok(if incomplete {
+                exit::INCOMPLETE
+            } else {
+                exit::OK
+            });
+        }
+        if s.actionable() == 0 {
+            if !args.quiet {
+                println!("\nNothing to delete.");
+            }
+            return Ok(if s.blocked_count() > 0 {
+                exit::INCOMPLETE
+            } else {
+                exit::OK
+            });
+        }
+
+        // Decision 9: --shred-all on best-effort storage.
+        let (be_count, be_bytes) = policy::shred_all_best_effort(&plan);
+        if be_count > 0 {
+            let overwrite = if assume_yes {
+                false
+            } else {
+                require_tty()?;
+                let q = format!(
+                    "\n--shred-all would overwrite {be_count} file(s) ({}) on best-effort storage (see above) — \
+                     slow and possibly without effect.\n[d]elete them plainly (recommended) / [o]verwrite anyway / [a]bort?",
+                    human_bytes(be_bytes * (ctx.opts.passes as u64 + 1))
+                );
+                match ui::ask(&q) {
+                    Some('o') => true,
+                    Some('d') => false,
+                    _ => return Ok(exit::ABORTED),
+                }
+            };
+            if !overwrite {
+                let n = policy::apply_shred_all(&mut plan, ctx.opts.shred_all, true);
+                if !args.quiet {
+                    println!("{n} file(s) will be deleted without overwriting.");
+                }
+                s = summary::summarize(&plan);
+            }
+        }
+
+        let blocked = s.blocked_count();
+        if blocked > 0 && !args.partial {
+            if assume_yes {
+                eprintln!("rmshred: {blocked} entr{} blocked; nothing changed. Use --partial to delete the rest.", if blocked == 1 { "y" } else { "ies" });
+                return Ok(exit::INCOMPLETE);
+            }
+            require_tty()?;
+            match ui::ask(&format!(
+                "\nPlan incomplete: {blocked} entr{} blocked. Delete everything else to free space? [y/N/r=re-check]",
+                if blocked == 1 { "y" } else { "ies" }
+            )) {
+                Some('y') => {}
+                Some('r') => continue,
+                _ => return Ok(exit::ABORTED),
+            }
+        } else if !assume_yes {
+            require_tty()?;
+            let q = format!(
+                "\nDelete {} entries{}? [y/N]",
+                s.actionable(),
+                if s.shred > 0 {
+                    format!(" ({} overwritten first)", s.shred)
+                } else {
+                    String::new()
+                }
+            );
+            if ui::ask(&q) != Some('y') {
+                return Ok(exit::ABORTED);
+            }
+        }
+        return execute(&args, &plan, &ctx, &s, &style, missing_fatal);
+    }
+}
+
+fn require_tty() -> Result<(), String> {
+    if ui::stdin_is_tty() {
+        Ok(())
+    } else {
+        Err("confirmation required but stdin is not a terminal; use --yes (or --check to only analyze)".into())
+    }
+}
+
+fn show(args: &Args, plan: &Plan, s: &Summary, style: &Style) -> Result<(), String> {
+    if let Some(p) = &args.plan_out {
+        let mut f =
+            std::fs::File::create(p).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+        summary::write_plan_json(plan, &mut f).map_err(|e| e.to_string())?;
+    }
+    if args.quiet {
+        for (p, e) in &plan.root_errors {
+            eprintln!("rmshred: {}: {e}", p.display());
+        }
+        return Ok(());
+    }
+    let mut out = std::io::stdout().lock();
+    if args.verbose {
+        summary::render_entries(plan, style, &mut out).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
+    }
+    summary::render(plan, s, style, &mut out).map_err(|e| e.to_string())?;
+    if !platform::is_elevated() && s.blocked.keys().any(|k| k.starts_with("access denied")) {
+        writeln!(
+            out,
+            "  {} some entries need elevated rights",
+            style.yellow("⚠")
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
+fn execute(
+    args: &Args,
+    plan: &Plan,
+    ctx: &Ctx,
+    s: &Summary,
+    style: &Style,
+    missing: bool,
+) -> Result<u8, String> {
+    let log = match &args.log {
+        Some(p) => {
+            Some(report::open_log(p).map_err(|e| format!("cannot open log {}: {e}", p.display()))?)
+        }
+        None => None,
+    };
+    let progress = !args.quiet && !args.verbose && std::io::stderr().is_terminal();
+    let sink = Sink::new(s.entries as u64, progress, args.verbose, log);
+    PHASE.store(1, Ordering::SeqCst);
+    platform::execute(plan, ctx, &sink);
+    sink.finish();
+
+    let r = &sink.report;
+    let failures = r.failures.lock().map(|f| f.clone()).unwrap_or_default();
+    let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    let kept = s.blocked_count() + s.skip.values().sum::<usize>();
+    if !args.quiet {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "\n{} {} files, {} directories; shredded {} file(s) ({} written)",
+            style.bold("Removed"),
+            ld(&r.files_deleted),
+            ld(&r.dirs_removed),
+            ld(&r.files_shredded),
+            human_bytes(ld(&r.bytes_overwritten)),
+        );
+        if ld(&r.discovered) > 0 {
+            let _ = writeln!(
+                out,
+                "  {} entries found in directories made readable",
+                ld(&r.discovered)
+            );
+        }
+        if kept > 0 {
+            let _ = writeln!(
+                out,
+                "  kept as planned: {kept} (blocked or skipped) + {} dir(s) containing them",
+                s.kept_dirs
+            );
+        }
+    }
+    for (p, e) in failures.iter().take(50) {
+        eprintln!("  {} {}: {e}", style.red("✗"), p.display());
+    }
+    if failures.len() > 50 {
+        eprintln!("  … and {} more failures", failures.len() - 50);
+    }
+    if r.interrupted.load(Ordering::Relaxed) {
+        eprintln!("Interrupted: {} entries not processed.", ld(&r.not_reached));
+        return Ok(exit::INTERRUPTED);
+    }
+    Ok(
+        if failures.is_empty() && kept == 0 && plan.root_errors.is_empty() && !missing {
+            exit::OK
+        } else if r.removed() == 0 && !failures.is_empty() {
+            exit::ERROR
+        } else {
+            exit::PARTIAL
+        },
+    )
+}
