@@ -1,25 +1,32 @@
-//! Windows backend — implemented in M2 (see docs/design.md, §3.2/§3.3).
+//! Windows backend: handle-relative `NtCreateFile`, POSIX-semantics deletes,
+//! probe-opens for the analysis, Restart Manager for lock holders,
+//! backup/restore privileges and ownership for ACL-blocked entries.
+//!
+//! Status: compiles (cross-checked from Linux); not yet executed on Windows.
 
-use std::path::PathBuf;
+mod exec;
+mod scan;
+mod storage;
+mod sys;
 
-use crate::model::Plan;
-use crate::options::Ctx;
-use crate::protect::Protector;
-use crate::report::Sink;
+use std::path::Path;
 
-pub fn analyze(paths: &[PathBuf], _ctx: &Ctx, _protector: &Protector) -> Plan {
-    let mut plan = Plan::default();
-    for p in paths {
-        plan.root_errors.push((
-            p.clone(),
-            "the Windows backend is not implemented yet (M2)".into(),
-        ));
-    }
-    plan
-}
-
-pub fn execute(_plan: &Plan, _ctx: &Ctx, _sink: &Sink) {}
+pub use exec::execute;
+pub use scan::analyze;
 
 pub fn is_elevated() -> bool {
-    false
+    sys::is_elevated()
+}
+
+/// PowerShell turns `'.\Dir Name\'` into `".\Dir Name\"` for native programs,
+/// and the C runtime reads `\"` as a literal quote — the path then contains
+/// a `"` (illegal in Windows names) and swallows following arguments.
+pub(crate) fn detect_quote_mangling(p: &Path) -> Option<String> {
+    let s = p.to_string_lossy();
+    s.contains('"').then(|| {
+        format!(
+            "path contains a '\"': {s}\n  PowerShell mangles quoted paths ending in a backslash; \
+             drop the trailing '\\' (e.g. '.\\Dir Name')"
+        )
+    })
 }
