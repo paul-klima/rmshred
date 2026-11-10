@@ -62,7 +62,9 @@ pub struct Summary {
     pub opaque: Group,
     pub skip: BTreeMap<&'static str, usize>,
     pub kept_dirs: usize,
+    /// Secrets with other hard links: deleted without overwriting.
     pub hardlinked_secrets: Vec<String>,
+    pub hardlinked_count: usize,
 }
 
 impl Summary {
@@ -107,7 +109,16 @@ fn add(s: &mut Summary, n: &Node, p: &Path) {
         }
     }
     match cat {
-        Category::Delete => s.delete += 1,
+        Category::Delete => {
+            s.delete += 1;
+            if n.secret.is_some() && n.nlink > 1 {
+                s.hardlinked_count += 1;
+                if s.hardlinked_secrets.len() < SAMPLES {
+                    s.hardlinked_secrets
+                        .push(format!("{} ({} links)", p.display(), n.nlink));
+                }
+            }
+        }
         Category::Shred => {
             s.shred += 1;
             s.shred_bytes += n.size;
@@ -118,10 +129,6 @@ fn add(s: &mut Summary, n: &Node, p: &Path) {
             };
             *s.shred_reasons.entry(reason).or_default() += 1;
             *s.shred_storage.entry(n.storage).or_default() += 1;
-            if n.nlink > 1 && s.hardlinked_secrets.len() < SAMPLES {
-                s.hardlinked_secrets
-                    .push(format!("{} ({} links)", p.display(), n.nlink));
-            }
         }
         Category::Blocked => {
             if let Status::Blocked(b) = &n.status {
@@ -269,8 +276,14 @@ pub fn render(
             )?;
         }
     }
-    for h in &s.hardlinked_secrets {
-        writeln!(out, "  {} secret has other hard links — overwriting also destroys the content under those names: {h}", style.yellow("⚠"))?;
+    if s.hardlinked_count > 0 {
+        writeln!(
+            out,
+            "  {} {} secret(s) have other hard links: deleted WITHOUT overwriting (the content stays reachable under the other names): {}",
+            style.yellow("⚠"),
+            s.hardlinked_count,
+            s.hardlinked_secrets.join(", ")
+        )?;
     }
     Ok(())
 }

@@ -122,11 +122,10 @@ impl Exec<'_> {
                 return false;
             }
         };
+        let original_mode = sys::mode_bits(&stx);
         if opaque {
-            let mode = Mode::from_raw_mode(sys::mode_bits(&stx) | 0o700);
-            if let Err(e) = fs::chmodat(dfd, &name, mode, AtFlags::empty()) {
-                self.sink
-                    .fail(rel, format!("cannot make readable: {}", sys::errno_msg(e)));
+            if let Err(e) = sys::chmod_checked(dfd, &name, n.id, |m| m | 0o700) {
+                self.sink.fail(rel, format!("cannot make readable: {e}"));
                 return false;
             }
         }
@@ -145,8 +144,9 @@ impl Exec<'_> {
                 return false;
             }
         }
+        let changed_mode = opaque || n.fixes.contains(Fixes::DIR_WRITE);
         if n.fixes.contains(Fixes::DIR_WRITE) && !opaque {
-            let mode = Mode::from_raw_mode(sys::mode_bits(&stx) | 0o300);
+            let mode = Mode::from_raw_mode(original_mode | 0o300);
             if let Err(e) = fs::fchmod(&cfd, mode) {
                 self.sink
                     .fail(rel, format!("cannot make writable: {}", sys::errno_msg(e)));
@@ -162,7 +162,13 @@ impl Exec<'_> {
                 storage: n.storage,
                 mnt: stx.stx_mnt_id,
             };
-            match rescan(self.ctx, &self.owners, self.root_mnt, &cfd, &facts, rel) {
+            let root_mnt = if self.ctx.opts.cross_fs {
+                stx.stx_mnt_id
+            } else {
+                self.root_mnt
+            };
+            let depth = rel.components().count() as u32;
+            match rescan(self.ctx, &self.owners, root_mnt, depth, &cfd, &facts, rel) {
                 Ok((children, _)) => {
                     self.sink.discovered(children.iter().map(count).sum());
                     let keep = children.iter().any(|c| c.keep);
@@ -180,6 +186,10 @@ impl Exec<'_> {
         drop(cfd);
 
         if n.is_blocked() || keep || !all_gone {
+            if changed_mode {
+                // The directory stays: give it its original permissions back.
+                let _ = sys::chmod_checked(dfd, &name, n.id, |_| original_mode);
+            }
             self.sink.skip(rel, "kept");
             return false;
         }
@@ -210,10 +220,8 @@ impl Exec<'_> {
     /// Overwrite, truncate, rename and unlink a file (design §3.4).
     fn shred(&self, dfd: &OwnedFd, name: &CStr, n: &Node) -> Result<u64, String> {
         if n.fixes.contains(Fixes::OWNER_WRITE) {
-            let st = sys::statx_at(dfd, name).map_err(sys::errno_msg)?;
-            let mode = Mode::from_raw_mode(sys::mode_bits(&st) | 0o200);
-            fs::chmodat(dfd, name, mode, AtFlags::empty())
-                .map_err(|e| format!("chmod u+w: {}", sys::errno_msg(e)))?;
+            sys::chmod_checked(dfd, name, n.id, |m| m | 0o200)
+                .map_err(|e| format!("chmod u+w: {e}"))?;
         }
         let fd = sys::open_file_write(dfd, name)
             .map_err(|e| format!("open for overwrite: {}", sys::errno_msg(e)))?;
@@ -227,7 +235,8 @@ impl Exec<'_> {
             st.stx_size,
             st.stx_blksize as u64,
             self.ctx.opts.passes,
-            &|| self.ctx.interrupted(),
+            // A first Ctrl-C lets the current file finish; a second one exits.
+            &|| false,
         )
         .map_err(|e| format!("overwrite failed (file kept, partially overwritten): {e}"))?;
         fs::ftruncate(&fd, 0).map_err(sys::errno_msg)?;

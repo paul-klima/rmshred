@@ -18,6 +18,9 @@ pub struct Report {
     pub discovered: AtomicU64,
     /// Entries left untouched because of an interrupt.
     pub not_reached: AtomicU64,
+    /// Entries intentionally left (blocked, skipped, kept directories),
+    /// including ones discovered in opaque directories.
+    pub kept: AtomicU64,
     pub interrupted: AtomicBool,
     pub failures: Mutex<Vec<(PathBuf, String)>>,
 }
@@ -112,6 +115,7 @@ impl Sink {
 
     /// Entry intentionally left (blocked/skipped/kept): only advances progress.
     pub fn skip(&self, rel: &Path, why: &str) {
+        self.report.kept.fetch_add(1, Ordering::Relaxed);
         self.log_line("kept", rel, why);
         self.tick();
     }

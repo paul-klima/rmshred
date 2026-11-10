@@ -4,6 +4,9 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added
+- Windows backend (in progress, M2)
+
 ## [1.0.0-alpha.1] — Linux backend
 
 First release.
@@ -19,6 +22,9 @@ First release.
 - `--check` (alias `--dry-run`), `--plan-out` (JSON), `--partial`, `--exclude`, `--cross-fs`, `-j`, `--log` (mode 0600), config file with `deny_unknown_fields`.
 - rm compatibility: `-r`/`-R` accepted (recursion is always on), `-f` = `--yes` + ignore missing paths.
 - Protected targets: filesystem roots, system directories and their direct children, home directories and their ancestors, configured paths.
+- Secrets with other hard links are deleted without overwriting (the shared inode may be reachable outside the target).
+- Read-only filesystems and bind-mounted files are predicted as blocked; deep trees (tested: 3000 levels) run on 256 MiB worker stacks with a 16384-level guard.
+- Modes of directories that were made readable/writable but stay (kept entries) are restored.
 - Integration tests including a plan-accuracy matrix (prediction == outcome), side-effect freedom of `--check` and refusals, 1500 directories at `ulimit -n 128`, paths beyond `PATH_MAX`, FIFOs, non-UTF-8 names.
 
 ### Not yet

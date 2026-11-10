@@ -96,13 +96,14 @@ pub fn open_dir_path(path: &std::path::Path) -> Result<OwnedFd, Errno> {
     )
 }
 
-pub fn open_file_read<Fd: AsFd>(dfd: Fd, name: &CStr) -> Result<OwnedFd, Errno> {
-    fs::openat(
-        dfd,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
+/// `noatime`: don't update the access time (only allowed for the owner).
+pub fn open_file_read<Fd: AsFd>(dfd: Fd, name: &CStr, noatime: bool) -> Result<OwnedFd, Errno> {
+    let mut flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    if noatime {
+        flags |= OFlags::NOATIME;
+    }
+    fs::openat(dfd, name, flags, Mode::empty())
 }
 
 pub fn open_file_write<Fd: AsFd>(dfd: Fd, name: &CStr) -> Result<OwnedFd, Errno> {
@@ -115,8 +116,41 @@ pub fn open_file_write<Fd: AsFd>(dfd: Fd, name: &CStr) -> Result<OwnedFd, Errno>
 }
 
 /// Effective-ID access check on `name` relative to `dfd` ("." = the dir itself).
-pub fn access<Fd: AsFd>(dfd: Fd, name: &CStr, a: Access) -> bool {
-    fs::accessat(dfd, name, a, AtFlags::EACCESS).is_ok()
+pub fn access_r<Fd: AsFd>(dfd: Fd, name: &CStr, a: Access) -> Result<(), Errno> {
+    fs::accessat(dfd, name, a, AtFlags::EACCESS)
+}
+
+/// chmod an entry without following symlinks and only if it is still the
+/// expected object: open it with `O_PATH|O_NOFOLLOW`, verify its identity,
+/// then chmod through `/proc/self/fd`. Returns the previous mode bits.
+pub fn chmod_checked<Fd: AsFd>(
+    dfd: Fd,
+    name: &CStr,
+    expected: ObjectId,
+    new_mode: impl FnOnce(u32) -> u32,
+) -> Result<u32, String> {
+    use std::os::fd::AsRawFd;
+    let fd = fs::openat(
+        dfd,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_msg)?;
+    let st = statx_fd(&fd).map_err(errno_msg)?;
+    if object_id(&st) != expected || kind_of(&st) == Kind::Link {
+        return Err("changed since analysis, not touched".into());
+    }
+    let old = mode_bits(&st);
+    let proc_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    fs::chmodat(
+        fs::CWD,
+        proc_path.as_str(),
+        Mode::from_raw_mode(new_mode(old)),
+        AtFlags::empty(),
+    )
+    .map_err(|e| format!("chmod: {}", errno_msg(e)))?;
+    Ok(old)
 }
 
 /// Directory entries (without `.` and `..`). Uses a large getdents buffer.

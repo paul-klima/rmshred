@@ -208,18 +208,21 @@ fn run_with(args: Args) -> Result<u8, String> {
     let interrupted = Arc::new(AtomicBool::new(false));
     let ctx = build_ctx(&args, &cfg, interrupted.clone())?;
     install_signal_handler(interrupted);
+    // Scan and execution recurse per directory level: give the workers big
+    // stacks (virtual memory, committed on use) and run everything inside
+    // the pool, so deep trees don't overflow the 8 MiB main-thread stack.
+    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(WORKER_STACK);
     if let Some(j) = args.jobs {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(j.max(1))
-            .build_global()
-            .map_err(|e| e.to_string())?;
+        pool = pool.num_threads(j.max(1));
     }
+    let pool = pool.build().map_err(|e| e.to_string())?;
     let protector = Protector::new(options::home_dir(), &cfg.protect.paths);
     let style = Style::new(&args.color, std::io::stdout().is_terminal());
     let assume_yes = args.yes || args.force;
 
     loop {
-        let mut plan = platform::analyze(&args.paths, &ctx, &protector);
+        let mut plan = pool.install(|| platform::analyze(&args.paths, &ctx, &protector));
+        check_outputs_outside_targets(&args, &plan)?;
         policy::apply_shred_all(&mut plan, ctx.opts.shred_all, false);
 
         let missing_fatal = !plan.missing.is_empty() && !args.force;
@@ -318,8 +321,41 @@ fn run_with(args: Args) -> Result<u8, String> {
                 return Ok(exit::ABORTED);
             }
         }
-        return execute(&args, &plan, &ctx, &s, &style, missing_fatal);
+        return pool.install(|| execute(&args, &plan, &ctx, &s, &style, missing_fatal));
     }
+}
+
+/// Stack size of the worker threads (see `run_with`).
+const WORKER_STACK: usize = 256 * 1024 * 1024;
+
+/// `--log` / `--plan-out` must not live inside a target: the directory could
+/// not be removed afterwards, and the log would be deleted with it.
+fn check_outputs_outside_targets(args: &Args, plan: &Plan) -> Result<(), String> {
+    let outputs = [
+        args.log.as_ref().map(|p| ("--log", p)),
+        args.plan_out
+            .as_ref()
+            .filter(|_| !args.check)
+            .map(|p| ("--plan-out", p)),
+    ];
+    for (flag, p) in outputs.into_iter().flatten() {
+        let parent = p
+            .parent()
+            .filter(|x| !x.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let Ok(dir) = std::fs::canonicalize(parent) else {
+            continue;
+        };
+        let full = dir.join(p.file_name().unwrap_or_default());
+        if let Some(r) = plan.roots.iter().find(|r| full.starts_with(&r.canonical)) {
+            return Err(format!(
+                "{flag} {} is inside the target {}; put it elsewhere",
+                p.display(),
+                r.given.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn require_tty() -> Result<(), String> {
@@ -382,7 +418,7 @@ fn execute(
     let r = &sink.report;
     let failures = r.failures.lock().map(|f| f.clone()).unwrap_or_default();
     let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-    let kept = s.blocked_count() + s.skip.values().sum::<usize>();
+    let kept = ld(&r.kept) as usize;
     if !args.quiet {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(
@@ -404,8 +440,7 @@ fn execute(
         if kept > 0 {
             let _ = writeln!(
                 out,
-                "  kept as planned: {kept} (blocked or skipped) + {} dir(s) containing them",
-                s.kept_dirs
+                "  kept: {kept} (blocked, skipped, or directories containing them)"
             );
         }
     }
@@ -415,7 +450,7 @@ fn execute(
     if failures.len() > 50 {
         eprintln!("  … and {} more failures", failures.len() - 50);
     }
-    if r.interrupted.load(Ordering::Relaxed) {
+    if r.interrupted.load(Ordering::Relaxed) || ctx.interrupted() {
         eprintln!("Interrupted: {} entries not processed.", ld(&r.not_reached));
         return Ok(exit::INTERRUPTED);
     }

@@ -59,6 +59,8 @@ For whole disks (e.g. returning a rented server) file-level tools are the wrong 
 - The analysis is read-only — no permission, symlink or file is touched before you confirm.
 - Links (symlinks, junctions) are removed, never followed. FIFOs, sockets and device nodes are removed by name, never opened.
 - Every entry is re-identified (device + inode) before it is touched; anything that changed since the analysis is left alone.
+- Nothing outside the targets is modified: permission fixes only apply to entries inside them (via `O_PATH` + identity check, never through a symlink), and a secret with **other hard links is deleted without overwriting** — overwriting the shared inode would destroy the content under the other names.
+- `path/` on a symlink removes the link, not the target's contents.
 - Refused targets: `/`, volume roots, system directories and their direct children, your home directory, its ancestors and other users' homes, and paths configured in `[protect]`.
 - No crossing into other filesystems / mount points unless `--cross-fs`.
 - Ctrl-C during analysis exits immediately; during deletion it finishes the current entries and reports what is left (exit 130).
@@ -66,6 +68,8 @@ For whole disks (e.g. returning a rented server) file-level tools are the wrong 
 ## Exit codes
 
 `0` done · `1` partial (failures, kept entries, missing paths) · `2` error / nothing done · `3` plan incomplete (`--check` with blocked entries, or blocked entries without `--partial`) · `4` declined at the prompt · `130` interrupted
+
+Notes: `-f` implies `--yes` but **not** `--partial` — a plan with blocked entries is refused (exit 3) unless `--partial` is given. If everything is blocked, `--partial` has nothing to do and also exits 3. `--log`/`--plan-out` must not point inside a target.
 
 ## Configuration
 

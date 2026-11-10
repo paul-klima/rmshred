@@ -110,14 +110,38 @@ impl Protector {
         }
         system.sort();
         system.dedup();
-        let mut precious: Vec<String> = extra.iter().map(|p| norm(p)).collect();
-        if let Some(h) = home {
-            precious.push(norm(&h));
+        // Compare against both the literal and the resolved spelling (e.g.
+        // `/home` → `/var/home` on Silverblue, symlinked config paths).
+        let expand = |list: &[&str]| -> Vec<String> {
+            let mut v = Vec::new();
+            for s in list {
+                v.push(norm(Path::new(s)));
+                if let Ok(c) = std::fs::canonicalize(s) {
+                    v.push(norm(&c));
+                }
+            }
+            v.sort();
+            v.dedup();
+            v
+        };
+        for s in system.clone() {
+            if let Ok(c) = std::fs::canonicalize(&s) {
+                system.push(norm(&c));
+            }
+        }
+        system.sort();
+        system.dedup();
+        let mut precious = Vec::new();
+        for p in extra.iter().chain(home.iter()) {
+            precious.push(norm(p));
+            if let Ok(c) = std::fs::canonicalize(p) {
+                precious.push(norm(&c));
+            }
         }
         Protector {
             system,
-            containers: CONTAINER_DIRS.iter().map(|s| norm(Path::new(s))).collect(),
-            home_parents: HOME_PARENTS.iter().map(|s| norm(Path::new(s))).collect(),
+            containers: expand(CONTAINER_DIRS),
+            home_parents: expand(HOME_PARENTS),
             precious,
         }
     }
