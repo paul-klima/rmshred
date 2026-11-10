@@ -39,35 +39,59 @@ pub fn execute(plan: &Plan, ctx: &Ctx, sink: &Sink) {
 }
 
 impl Exec<'_> {
-    /// Open `n` relative to `parent` with `access`, taking ownership first if
-    /// the plan says so, and verify it is still the analysed object.
-    fn open(&self, parent: &Handle, n: &Node, access: u32) -> Result<Handle, String> {
+    /// Open `n` relative to `parent` with `access` and verify it is still
+    /// the analysed object. Entries the analysis found accessible only with
+    /// elevated rights are opened with backup intent; if that is denied too,
+    /// ownership is taken as a last resort — only after verifying identity
+    /// (and, for files, that no other hard link exists), and always reported.
+    fn open(&self, parent: &Handle, n: &Node, access: u32, rel: &Path) -> Result<Handle, String> {
+        use windows_sys::Win32::Foundation::STATUS_ACCESS_DENIED;
         let name = sys::wide(&n.name);
         let dir = match n.kind {
             Kind::Dir => Some(true),
             Kind::File => Some(false),
             _ => None,
         };
-        let privileged = n.fixes.contains(Fixes::TAKE_OWNERSHIP);
-        let h = match sys::open_at(parent, &name, access, dir, privileged) {
+        let elevated = n.fixes.contains(Fixes::ELEVATED) || n.fixes.contains(Fixes::TAKE_OWNERSHIP);
+        let opaque = n.status == Status::Opaque;
+        let h = match sys::open_at(parent, &name, access, dir, elevated) {
             Ok(h) => h,
-            Err(_) if privileged => {
+            Err(NtStatus(s))
+                if s == STATUS_ACCESS_DENIED && elevated && self.ctx.opts.take_ownership =>
+            {
                 let owner = sys::open_at(
                     parent,
                     &name,
-                    WRITE_OWNER | WRITE_DAC | READ_CONTROL,
+                    WRITE_OWNER | WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES,
                     dir,
                     true,
                 )
                 .map_err(|e| format!("cannot open to take ownership: {}", e.message()))?;
+                if opaque {
+                    // No identity from the analysis: at least require a real directory.
+                    match sys::attr_tag(&owner) {
+                        Ok((a, _)) if a & 0x10 != 0 && a & 0x400 == 0 => {}
+                        _ => return Err("changed since analysis, not touched".into()),
+                    }
+                } else if sys::object_id(&owner).ok() != Some(n.id) {
+                    return Err("changed since analysis, not touched".into());
+                }
+                if n.kind == Kind::File && sys::link_count(&owner).unwrap_or(2) > 1 {
+                    return Err("has other hard links; ownership not changed".into());
+                }
                 sys::take_ownership(&owner).map_err(|e| format!("cannot take ownership: {e}"))?;
                 drop(owner);
-                sys::open_at(parent, &name, access, dir, true).map_err(|e| e.message())?
+                self.sink.ownership_changed(rel);
+                sys::open_at(parent, &name, access, dir, true).map_err(|e| {
+                    format!(
+                        "ownership changed, but still not deletable: {}",
+                        e.message()
+                    )
+                })?
             }
             Err(e) => return Err(open_error(e)),
         };
-        // An opaque directory had no identity in the analysis.
-        if n.status != Status::Opaque {
+        if !opaque {
             match sys::object_id(&h) {
                 Ok(id) if id == n.id => {}
                 _ => return Err("changed since analysis, not touched".into()),
@@ -106,14 +130,15 @@ impl Exec<'_> {
                     parent,
                     n,
                     DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                    rel,
                 )?;
                 let (attrs, _) = sys::attr_tag(&h).map_err(|e| e.to_string())?;
                 sys::set_attributes(&h, attrs & !FILE_ATTRIBUTE_READONLY)
                     .map_err(|e| format!("clear read-only: {e}"))?;
             }
-            let h = self.open(parent, n, access)?;
+            let h = self.open(parent, n, access, rel)?;
             if shred {
-                let written = self.shred(parent, n, &h)?;
+                let written = self.shred(n, &h)?;
                 Ok(Done::Shredded(written))
             } else {
                 sys::delete_by_handle(&h, true).map_err(|e| e.to_string())?;
@@ -140,7 +165,7 @@ impl Exec<'_> {
         }
         let can_delete = !n.is_blocked();
         let access = DIR_LIST | if can_delete { DELETE } else { 0 };
-        let h = match self.open(parent, n, access) {
+        let h = match self.open(parent, n, access, rel) {
             Ok(h) => h,
             Err(e) => {
                 self.sink.fail(rel, e);
@@ -203,23 +228,26 @@ impl Exec<'_> {
     }
 
     /// Overwrite main and alternate data streams, truncate, rename, delete.
-    fn shred(&self, parent: &Handle, n: &Node, h: &Handle) -> Result<u64, String> {
+    fn shred(&self, n: &Node, h: &Handle) -> Result<u64, String> {
         let passes = self.ctx.opts.passes;
         // A first Ctrl-C lets the current file finish; a second one exits.
         let stop = || false;
         let mut written = 0;
         let name = sys::wide(&n.name);
-        for (stream, size) in sys::alternate_streams(h) {
-            let mut full = name.clone();
-            full.extend_from_slice(&stream);
+        if sys::link_count(h).unwrap_or(2) > 1 {
+            return Err("gained hard links since analysis; not overwritten, kept".into());
+        }
+        let elevated = n.fixes.contains(Fixes::ELEVATED) || n.fixes.contains(Fixes::TAKE_OWNERSHIP);
+        for (stream, size) in sys::alternate_streams(h).map_err(|e| format!("{e} (file kept)"))? {
+            // Relative to the open file handle: cannot be redirected by a rename.
             let sh = sys::open_at(
-                parent,
-                &full,
+                h,
+                &stream,
                 FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
                 Some(false),
-                false,
+                elevated,
             )
-            .map_err(|e| format!("open stream: {}", e.message()))?;
+            .map_err(|e| format!("open stream: {} (file kept)", e.message()))?;
             written += overwrite::overwrite(&HTarget(&sh), size, 4096, passes, &stop)
                 .map_err(|e| format!("overwrite stream failed (file kept): {e}"))?;
             sys::set_len(&sh, 0).map_err(|e| e.to_string())?;

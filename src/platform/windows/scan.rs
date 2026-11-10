@@ -4,6 +4,7 @@
 //! prediction. Nothing is modified.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{
@@ -36,6 +37,10 @@ pub(super) struct Scanner<'a> {
     pub root_path: &'a Path,
     /// Nesting depth below the root (guards the recursion).
     pub depth: u32,
+    /// The process is elevated (even if privileges are not used).
+    pub elevated: bool,
+    /// Set when a cloud placeholder was seen (plan-wide warning).
+    pub cloud: &'a AtomicBool,
 }
 
 const MAX_DEPTH: u32 = 16_384;
@@ -78,6 +83,21 @@ pub(super) fn probe(
         }
         Err(e) => Probe::Other(e),
     }
+}
+
+/// Cloud Files placeholders (OneDrive, Nextcloud, …): IO_REPARSE_TAG_CLOUD_*.
+fn is_cloud_tag(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
+/// Executable images that a running process may have mapped.
+fn is_image(name: &str) -> bool {
+    matches!(
+        name.rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("exe" | "dll" | "sys" | "pyd" | "node" | "ocx" | "cpl" | "scr" | "com")
+    )
 }
 
 pub(super) fn kind_of(attrs: u32, tag: u32) -> Kind {
@@ -127,6 +147,10 @@ impl Scanner<'_> {
         let mut n = Node::new(os_name, kind, Default::default());
         n.size = if kind == Kind::File { size } else { 0 };
         n.storage = storage;
+        let reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        if reparse && is_cloud_tag(tag) {
+            self.cloud.store(true, Ordering::Relaxed);
+        }
         if self.ctx.excludes.is_excluded(&rel_str, &name_str) {
             n.action = Action::Skip(SkipReason::Excluded);
             return Some(n);
@@ -134,11 +158,17 @@ impl Scanner<'_> {
 
         // Classify secrets before probing: they need write access too.
         let readonly = attrs & FILE_ATTRIBUTE_READONLY != 0;
-        let placeholder = attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
-            != 0
-            || attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        let placeholder =
+            attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0 || reparse;
         if kind == Kind::File {
             self.classify_file(parent, name, &rel_str, &name_str, size, placeholder, &mut n);
+            if n.action == Action::Shred && reparse {
+                // WOF/dedup/cloud files keep their data outside the main
+                // stream: writing would hydrate them or miss the real data.
+                n.action = Action::Delete;
+                n.shred_skipped =
+                    Some("data stored via a reparse point (cloud/dedup/compressed)".into());
+            }
         }
         let shred = n.action == Action::Shred;
         if shred && readonly {
@@ -150,26 +180,38 @@ impl Scanner<'_> {
             }
         }
 
-        let mut access = DELETE | FILE_READ_ATTRIBUTES;
-        if shred {
-            access |= if readonly {
+        let base = DELETE | FILE_READ_ATTRIBUTES | if kind == Kind::Dir { DIR_LIST } else { 0 };
+        let access = if shred {
+            base | if readonly {
                 FILE_WRITE_ATTRIBUTES
             } else {
                 FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES
-            };
-        }
-        if kind == Kind::Dir {
-            access |= DIR_LIST;
-        }
+            }
+        } else {
+            base
+        };
         let dir_opt = match kind {
             Kind::Dir => Some(true),
             Kind::File => Some(false),
             _ => None,
         };
-        let handle = match probe(parent, name, access, dir_opt, self.privileged) {
+        let mut result = probe(parent, name, access, dir_opt, self.privileged);
+        if shred && matches!(result, Probe::Denied) {
+            // Deletable but not writable (EFS without the key, ACL): the
+            // overwrite would be dropped silently — block instead.
+            if let Probe::Granted(_) | Probe::Privileged(_) =
+                probe(parent, name, base, dir_opt, self.privileged)
+            {
+                n.block(Blocked::SecretNotWritable {
+                    owner: "another account".into(),
+                });
+                return Some(n);
+            }
+        }
+        let handle = match std::mem::replace(&mut result, Probe::Gone) {
             Probe::Granted(h) => Some(h),
             Probe::Privileged(h) => {
-                n.fixes.insert(Fixes::TAKE_OWNERSHIP);
+                n.fixes.insert(Fixes::ELEVATED);
                 Some(h)
             }
             Probe::Gone => return None,
@@ -181,7 +223,7 @@ impl Scanner<'_> {
             }
             Probe::Denied => {
                 n.block(Blocked::AccessDenied {
-                    elevation_would_help: !self.privileged,
+                    elevation_would_help: !self.elevated,
                 });
                 None
             }
@@ -205,6 +247,18 @@ impl Scanner<'_> {
                 if n.nlink > 1 {
                     n.action = Action::Delete;
                     n.fixes.remove(Fixes::CLEAR_READONLY);
+                    n.shred_skipped = Some(format!(
+                        "{} hard links: the content stays reachable under the other names",
+                        n.nlink
+                    ));
+                }
+            }
+            // Running programs and loaded DLLs open their image with
+            // SHARE_DELETE, so the probe succeeds but the delete would fail.
+            if kind == Kind::File && is_image(&name_str) {
+                let holders = locked_holders(parent, name);
+                if !holders.is_empty() {
+                    n.block(Blocked::Locked { holders });
                 }
             }
         }
@@ -218,7 +272,7 @@ impl Scanner<'_> {
             None => match probe(parent, name, DIR_LIST, Some(true), self.privileged) {
                 Probe::Granted(h) => Some(h),
                 Probe::Privileged(h) => {
-                    n.fixes.insert(Fixes::TAKE_OWNERSHIP);
+                    n.fixes.insert(Fixes::ELEVATED);
                     Some(h)
                 }
                 _ => None,
@@ -326,9 +380,12 @@ fn is_dot_path(p: &Path) -> bool {
 }
 
 pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
-    let privileged = ctx.opts.take_ownership && sys::is_elevated() && sys::enable_privileges();
+    let elevated = sys::is_elevated();
+    let privileged = ctx.opts.take_ownership && elevated && sys::enable_privileges();
     let storages = StorageCache::default();
+    let cloud = AtomicBool::new(false);
     let mut plan = Plan::default();
+    // Lower-cased resolved paths of accepted roots (NTFS is case-insensitive).
     let mut seen: Vec<PathBuf> = Vec::new();
 
     for path in paths {
@@ -341,13 +398,30 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
             fail(&mut plan, "refusing to remove '.' or '..'".into());
             continue;
         }
-        let Some(name) = path.file_name() else {
+        let Some(raw_name) = path.file_name() else {
             fail(
                 &mut plan,
                 "refusing to delete a drive or volume root".into(),
             );
             continue;
         };
+        // Win32 strips trailing dots and spaces; NT would open them literally.
+        let name_str = raw_name.to_string_lossy();
+        let trimmed = name_str.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() {
+            fail(&mut plan, "invalid name".into());
+            continue;
+        }
+        // Stream syntax (`dir::$INDEX_ALLOCATION`, `file:ads`) would bypass
+        // the protected-path check and name something else than shown.
+        if trimmed.contains(':') {
+            fail(
+                &mut plan,
+                "refusing a name with ':' (alternate stream syntax)".into(),
+            );
+            continue;
+        }
+        let name = std::ffi::OsString::from(trimmed);
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
@@ -359,22 +433,10 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
                 continue;
             }
         };
-        let canonical = canon_parent.join(name);
+        let canonical = canon_parent.join(&name);
         if let Err(msg) = protector.check(&canonical) {
             fail(&mut plan, msg);
             continue;
-        }
-        if seen.iter().any(|s| canonical.starts_with(s)) {
-            continue;
-        }
-        let mut i = 0;
-        while i < seen.len() {
-            if seen[i].starts_with(&canonical) {
-                seen.remove(i);
-                plan.roots.remove(i);
-            } else {
-                i += 1;
-            }
         }
         let pdir = match sys::open_dir_path(&canon_parent) {
             Ok(h) => h,
@@ -383,46 +445,64 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
                 continue;
             }
         };
-        let wname = sys::wide(name);
-        // Attributes of the root itself (without following it).
-        let (attrs, tag, size) = match sys::open_at(
-            &pdir,
-            &wname,
-            windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES,
-            None,
-            false,
-        ) {
-            Ok(h) => {
-                let (a, t) = sys::attr_tag(&h).unwrap_or((0, 0));
-                let size = std::fs::symlink_metadata(&canonical)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                (a, t, size)
-            }
-            Err(NtStatus(s))
-                if s == STATUS_OBJECT_NAME_NOT_FOUND || s == STATUS_OBJECT_PATH_NOT_FOUND =>
-            {
-                plan.missing.push(path.clone());
-                continue;
-            }
-            Err(NtStatus(s)) if s == STATUS_ACCESS_DENIED => {
-                // Fall back to directory metadata from the parent listing.
-                match std::fs::symlink_metadata(&canonical) {
-                    Ok(m) => {
-                        use std::os::windows::fs::MetadataExt;
-                        (m.file_attributes(), 0, m.len())
-                    }
-                    Err(e) => {
-                        fail(&mut plan, e.to_string());
-                        continue;
+        let wname = sys::wide(&name);
+        // Open the root itself (never following it) for its attributes and
+        // its real path: 8.3 short names (PROGRA~1) resolve to long names here.
+        let (attrs, tag, size, resolved) =
+            match sys::open_at(&pdir, &wname, FILE_READ_ATTRIBUTES, None, false) {
+                Ok(h) => {
+                    let (a, t) = sys::attr_tag(&h).unwrap_or((0, 0));
+                    let size = sys::file_size(&h).unwrap_or(0);
+                    let resolved = sys::final_path(&h).map(|w| PathBuf::from(sys::os_string(&w)));
+                    (a, t, size, resolved)
+                }
+                Err(NtStatus(s))
+                    if s == STATUS_OBJECT_NAME_NOT_FOUND || s == STATUS_OBJECT_PATH_NOT_FOUND =>
+                {
+                    plan.missing.push(path.clone());
+                    continue;
+                }
+                Err(NtStatus(s)) if s == STATUS_ACCESS_DENIED => {
+                    match std::fs::symlink_metadata(&canonical) {
+                        Ok(m) => {
+                            use std::os::windows::fs::MetadataExt;
+                            (m.file_attributes(), 0, m.len(), sys::long_path(&canonical))
+                        }
+                        Err(e) => {
+                            fail(&mut plan, e.to_string());
+                            continue;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                fail(&mut plan, e.message());
-                continue;
-            }
+                Err(e) => {
+                    fail(&mut plan, e.message());
+                    continue;
+                }
+            };
+        let Some(resolved) = resolved else {
+            fail(
+                &mut plan,
+                "cannot determine the real path of the target; refusing".into(),
+            );
+            continue;
         };
+        if let Err(msg) = protector.check(&resolved) {
+            fail(&mut plan, msg);
+            continue;
+        }
+        let key = PathBuf::from(resolved.to_string_lossy().to_lowercase());
+        if seen.iter().any(|s| key.starts_with(s)) {
+            continue;
+        }
+        let mut i = 0;
+        while i < seen.len() {
+            if seen[i].starts_with(&key) {
+                seen.remove(i);
+                plan.roots.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         let volume = sys::object_id(&pdir).map(|i| i.dev).unwrap_or(0);
         let storage = storages.index(&pdir, volume, &canon_parent, false);
         let scanner = Scanner {
@@ -432,6 +512,8 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
             volume,
             root_path: &canon_parent,
             depth: 0,
+            elevated,
+            cloud: &cloud,
         };
         let Some(mut node) =
             scanner.scan_entry(&pdir, &wname, attrs, tag, size, storage, Path::new(""))
@@ -440,15 +522,22 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
             continue;
         };
         finalize(&mut node);
-        seen.push(canonical.clone());
+        seen.push(key);
         plan.roots.push(Root {
             given: path.clone(),
             parent: canon_parent,
-            canonical,
+            canonical: resolved,
             node,
         });
     }
     plan.storages = storages.into_vec();
+    if cloud.load(Ordering::Relaxed) {
+        plan.warnings.push(
+            "cloud-synced files found (OneDrive/Nextcloud/…): deleting them here also deletes them in the cloud \
+             after the next sync"
+                .into(),
+        );
+    }
     plan
 }
 
@@ -460,13 +549,17 @@ pub(super) fn rescan(
     rel: &Path,
     depth: u32,
 ) -> std::io::Result<Vec<Node>> {
+    let cloud = AtomicBool::new(false);
+    let elevated = sys::is_elevated();
     let s = Scanner {
         ctx,
-        privileged: ctx.opts.take_ownership && sys::is_elevated(),
+        privileged: ctx.opts.take_ownership && elevated,
         storages: None,
         volume: 0,
         root_path: Path::new(""),
         depth,
+        elevated,
+        cloud: &cloud,
     };
     let mut children = s.scan_dir(dir, storage, rel)?;
     for c in &mut children {

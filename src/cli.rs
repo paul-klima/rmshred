@@ -430,6 +430,14 @@ fn execute(
             ld(&r.files_shredded),
             human_bytes(ld(&r.bytes_overwritten)),
         );
+        if ld(&r.ownership_changed) > 0 {
+            let _ = writeln!(
+                out,
+                "  {} ownership and ACL replaced on {} entr(y/ies) (see log / output above)",
+                style.yellow("⚠"),
+                ld(&r.ownership_changed)
+            );
+        }
         if ld(&r.discovered) > 0 {
             let _ = writeln!(
                 out,

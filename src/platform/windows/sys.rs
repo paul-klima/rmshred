@@ -21,8 +21,8 @@ use windows_sys::Win32::Foundation::{
     NTSTATUS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
-    SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS,
-    SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, TRUSTEE_IS_SID,
+    TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation, TokenUser,
@@ -329,8 +329,25 @@ pub fn delete_by_handle(h: &Handle, readonly: bool) -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(e as i32));
     }
     if readonly {
+        // The delete handle has no FILE_WRITE_ATTRIBUTES: reopen with it to
+        // clear the read-only attribute (FAT/exFAT have no POSIX delete).
         if let Ok((attrs, _)) = attr_tag(h) {
-            let _ = set_attributes(h, attrs & !1);
+            if attrs & 1 != 0 {
+                use windows_sys::Win32::Storage::FileSystem::{ReOpenFile, FILE_WRITE_ATTRIBUTES};
+                // SAFETY: h is a valid handle; the result is checked.
+                let w = unsafe {
+                    ReOpenFile(
+                        h.0,
+                        FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                        SHARE_ALL,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                    )
+                };
+                if w != INVALID_HANDLE_VALUE {
+                    let w = Handle(w);
+                    let _ = set_attributes(&w, attrs & !1);
+                }
+            }
         }
     }
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -486,33 +503,71 @@ pub fn allocated_ranges(h: &Handle, len: u64) -> std::io::Result<Vec<(u64, u64)>
     Ok(out)
 }
 
-/// Names of alternate data streams (`:name:$DATA`), excluding the main stream.
-pub fn alternate_streams(h: &Handle) -> Vec<(Vec<u16>, u64)> {
-    let mut buf = vec![0u64; 8 * 1024];
-    let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
-    let st = unsafe {
-        NtQueryInformationFile(
-            h.0,
-            &mut iosb,
-            buf.as_mut_ptr() as *mut c_void,
-            (buf.len() * 8) as u32,
-            FileStreamInformation,
-        )
+/// Names (`:name:$DATA`) and sizes of alternate data streams, excluding the
+/// main stream. `Ok(empty)` on filesystems without streams; an error if the
+/// list cannot be read (the caller must not claim the file was shredded).
+pub fn alternate_streams(h: &Handle) -> std::io::Result<Vec<(Vec<u16>, u64)>> {
+    use windows_sys::Win32::Foundation::{
+        STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_DEVICE_REQUEST,
+        STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
+        STATUS_NOT_SUPPORTED,
     };
-    if st < 0 {
-        return Vec::new();
+    let mut words = 8 * 1024;
+    let (buf, len) = loop {
+        let mut buf = vec![0u64; words];
+        let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
+        // SAFETY: buf is a valid, 8-byte aligned out-buffer of the given size.
+        let st = unsafe {
+            NtQueryInformationFile(
+                h.0,
+                &mut iosb,
+                buf.as_mut_ptr() as *mut c_void,
+                (words * 8) as u32,
+                FileStreamInformation,
+            )
+        };
+        if st >= 0 {
+            break (buf, iosb.Information);
+        }
+        if (st == STATUS_BUFFER_OVERFLOW || st == STATUS_INFO_LENGTH_MISMATCH)
+            && words < 4 * 1024 * 1024
+        {
+            words *= 4;
+            continue;
+        }
+        if [
+            STATUS_INVALID_PARAMETER,
+            STATUS_NOT_IMPLEMENTED,
+            STATUS_INVALID_INFO_CLASS,
+            STATUS_NOT_SUPPORTED,
+            STATUS_INVALID_DEVICE_REQUEST,
+        ]
+        .contains(&st)
+        {
+            return Ok(Vec::new()); // no stream support (FAT, some network fs)
+        }
+        return Err(std::io::Error::other(format!(
+            "cannot list streams: {}",
+            NtStatus(st).message()
+        )));
+    };
+    let mut out = Vec::new();
+    if len == 0 {
+        return Ok(out);
     }
     let base = buf.as_ptr() as *const u8;
+    let main: Vec<u16> = "::$DATA".encode_utf16().collect();
     let mut off = 0usize;
-    let mut out = Vec::new();
     loop {
-        // SAFETY: chain of FILE_STREAM_INFORMATION records filled by the kernel.
+        if off + size_of::<FILE_STREAM_INFORMATION>() > len {
+            break;
+        }
+        // SAFETY: chain of FILE_STREAM_INFORMATION records within `len` bytes.
         let info = unsafe { &*(base.add(off) as *const FILE_STREAM_INFORMATION) };
         let name = unsafe {
             std::slice::from_raw_parts(info.StreamName.as_ptr(), info.StreamNameLength as usize / 2)
                 .to_vec()
         };
-        let main: Vec<u16> = "::$DATA".encode_utf16().collect();
         if !name.is_empty() && name != main {
             out.push((name, info.StreamSize as u64));
         }
@@ -521,7 +576,27 @@ pub fn alternate_streams(h: &Handle) -> Vec<(Vec<u16>, u64)> {
         }
         off += info.NextEntryOffset as usize;
     }
-    out
+    Ok(out)
+}
+
+/// Expand 8.3 short names (`PROGRA~1`) in an existing path.
+pub fn long_path(p: &Path) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let mut w = wide(p.as_os_str());
+    w.push(0);
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: w is NUL-terminated, buf is valid for its length.
+        let n =
+            unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(std::path::PathBuf::from(os_string(&buf[..n])));
+        }
+        buf.resize(n + 1, 0);
+    }
 }
 
 /// `\\?\C:\…` path of an open handle (for display and Restart Manager).
@@ -544,8 +619,10 @@ pub fn final_path(h: &Handle) -> Option<Vec<u16>> {
 
 /// Processes holding a file open, via the Restart Manager.
 pub fn lock_holders(path: &[u16]) -> Vec<String> {
+    use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
     let mut session = 0u32;
     let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    // SAFETY: out-pointers are valid.
     if unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) } != 0 {
         return Vec::new();
     }
@@ -554,29 +631,37 @@ pub fn lock_holders(path: &[u16]) -> Vec<String> {
     let files = [p.as_ptr()];
     let mut out = Vec::new();
     if unsafe { RmRegisterResources(session, 1, files.as_ptr(), 0, null(), 0, null()) } == 0 {
-        let mut needed = 0u32;
-        let mut count = 16u32;
-        let mut infos: Vec<RM_PROCESS_INFO> = (0..16).map(|_| unsafe { zeroed() }).collect();
-        let mut reasons = 0u32;
-        if unsafe {
-            RmGetList(
-                session,
-                &mut needed,
-                &mut count,
-                infos.as_mut_ptr(),
-                &mut reasons,
-            )
-        } == 0
-        {
-            for i in &infos[..count as usize] {
-                let len = i
-                    .strAppName
-                    .iter()
-                    .position(|c| *c == 0)
-                    .unwrap_or(i.strAppName.len());
-                let name = String::from_utf16_lossy(&i.strAppName[..len]);
-                out.push(format!("{name} (PID {})", i.Process.dwProcessId));
+        let mut cap = 16u32;
+        for _ in 0..4 {
+            let mut needed = 0u32;
+            let mut count = cap;
+            let mut infos: Vec<RM_PROCESS_INFO> = (0..cap).map(|_| unsafe { zeroed() }).collect();
+            let mut reasons = 0u32;
+            let e = unsafe {
+                RmGetList(
+                    session,
+                    &mut needed,
+                    &mut count,
+                    infos.as_mut_ptr(),
+                    &mut reasons,
+                )
+            };
+            if e == ERROR_MORE_DATA {
+                cap = needed.max(cap * 2);
+                continue;
             }
+            if e == 0 {
+                for i in &infos[..count as usize] {
+                    let len = i
+                        .strAppName
+                        .iter()
+                        .position(|c| *c == 0)
+                        .unwrap_or(i.strAppName.len());
+                    let name = String::from_utf16_lossy(&i.strAppName[..len]);
+                    out.push(format!("{name} (PID {})", i.Process.dwProcessId));
+                }
+            }
+            break;
         }
     }
     unsafe { RmEndSession(session) };
@@ -646,12 +731,20 @@ pub fn enable_privileges() -> bool {
 
 /// Make the current user the owner of the object and replace its DACL with
 /// a single "full control for me" entry (the object is deleted right after).
+/// Uses `SetKernelObjectSecurity`, which — unlike `SetSecurityInfo` — does
+/// not propagate inheritance changes to the children of a directory.
 pub fn take_ownership(h_write_owner_dac: &Handle) -> std::io::Result<()> {
+    use windows_sys::Win32::Security::{
+        InitializeSecurityDescriptor, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, SECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED,
+    };
     let Some(t) = process_token(TOKEN_QUERY) else {
         return Err(last_error());
     };
     let mut buf = vec![0u64; 64];
     let mut len = 0u32;
+    // SAFETY: buf is an aligned out-buffer of the given size.
     if unsafe {
         GetTokenInformation(
             t.0,
@@ -666,20 +759,6 @@ pub fn take_ownership(h_write_owner_dac: &Handle) -> std::io::Result<()> {
     }
     // SAFETY: GetTokenInformation(TokenUser) filled a TOKEN_USER at buf.
     let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
-    let e = unsafe {
-        SetSecurityInfo(
-            h_write_owner_dac.0,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            sid,
-            null_mut(),
-            null(),
-            null(),
-        )
-    };
-    if e != 0 {
-        return Err(std::io::Error::from_raw_os_error(e as i32));
-    }
     let ea = EXPLICIT_ACCESS_W {
         grfAccessPermissions: GENERIC_ALL,
         grfAccessMode: SET_ACCESS,
@@ -697,22 +776,33 @@ pub fn take_ownership(h_write_owner_dac: &Handle) -> std::io::Result<()> {
     if e != 0 {
         return Err(std::io::Error::from_raw_os_error(e as i32));
     }
-    let e = unsafe {
-        SetSecurityInfo(
-            h_write_owner_dac.0,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            acl,
-            null(),
-        )
+    let mut sd: SECURITY_DESCRIPTOR = unsafe { zeroed() };
+    let psd = &mut sd as *mut SECURITY_DESCRIPTOR as *mut c_void;
+    // SAFETY: psd points to a SECURITY_DESCRIPTOR we own; sid and acl stay
+    // alive until after SetKernelObjectSecurity.
+    let ok = unsafe {
+        InitializeSecurityDescriptor(
+            psd,
+            windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION,
+        ) != 0
+            && SetSecurityDescriptorOwner(psd, sid, 0) != 0
+            && SetSecurityDescriptorDacl(psd, 1, acl, 0) != 0
+            && SetSecurityDescriptorControl(psd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
+            && SetKernelObjectSecurity(
+                h_write_owner_dac.0,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                psd,
+            ) != 0
     };
+    let err = last_error();
     unsafe { LocalFree(acl as *mut c_void) };
-    if e != 0 {
-        return Err(std::io::Error::from_raw_os_error(e as i32));
+    if ok {
+        Ok(())
+    } else {
+        Err(err)
     }
-    Ok(())
 }
 
 pub fn os_string(w: &[u16]) -> OsString {

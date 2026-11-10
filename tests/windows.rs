@@ -194,3 +194,45 @@ fn powershell_quote_mangling_is_explained() {
     assert_eq!(code(&o), 2);
     assert!(out(&o).contains("PowerShell"));
 }
+
+#[test]
+fn short_names_and_stream_syntax_cannot_bypass_protection() {
+    // Review finding: `C:\PROGRA~1` and `dir::$INDEX_ALLOCATION` named a
+    // protected directory without matching the protected-path list.
+    let t = tempfile::tempdir().unwrap();
+    for p in [
+        r"C:\PROGRA~1",
+        r"C:\Program Files::$INDEX_ALLOCATION",
+        r"C:\Windows:x",
+    ] {
+        let o = run(t.path(), &["--check", p]);
+        assert_eq!(code(&o), 2, "{p}: {}", out(&o));
+    }
+}
+
+#[test]
+fn trailing_dot_root_means_the_same_as_win32() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("d/x.txt"), "x");
+    let o = run(t.path(), &["-y", "d."]);
+    assert_eq!(code(&o), 0, "{}", out(&o));
+    assert!(!t.path().join("d").exists());
+}
+
+#[test]
+fn lock_holder_is_named() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("d/locked.txt"), "x");
+    let _guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(t.path().join("d/locked.txt"))
+        .unwrap();
+    let o = run(t.path(), &["--check", "d"]);
+    assert_eq!(code(&o), 3);
+    assert!(
+        out(&o).contains("PID"),
+        "holder process listed: {}",
+        out(&o)
+    );
+}
