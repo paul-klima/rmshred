@@ -113,3 +113,11 @@ All `make` targets run cargo with `nice -n 10`.
 
 - [Design](docs/design.md) — goals, design, decisions
 - [Git workflow & releases](docs/git-workflow.md)
+
+## License
+
+Copyright (c) 2026 Paul Klima.
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in rmshred by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
