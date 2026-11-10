@@ -34,7 +34,11 @@ pub(super) struct Scanner<'a> {
     pub storages: Option<&'a StorageCache>,
     pub volume: u64,
     pub root_path: &'a Path,
+    /// Nesting depth below the root (guards the recursion).
+    pub depth: u32,
 }
+
+const MAX_DEPTH: u32 = 16_384;
 
 /// What a probe-open told us.
 pub(super) enum Probe {
@@ -195,6 +199,14 @@ impl Scanner<'_> {
                     message: format!("cannot identify: {e}"),
                 }),
             }
+            // Other hard links share the data: delete the name only.
+            if n.action == Action::Shred {
+                n.nlink = sys::link_count(h).unwrap_or(1);
+                if n.nlink > 1 {
+                    n.action = Action::Delete;
+                    n.fixes.remove(Fixes::CLEAR_READONLY);
+                }
+            }
         }
         if kind != Kind::Dir {
             return Some(n);
@@ -226,7 +238,17 @@ impl Scanner<'_> {
                 n.id = id;
             }
         }
-        match self.scan_dir(&h, n.storage, &rel) {
+        if self.depth >= MAX_DEPTH {
+            n.block(Blocked::Error {
+                message: format!("nested deeper than {MAX_DEPTH} levels"),
+            });
+            return Some(n);
+        }
+        let child = Scanner {
+            depth: self.depth + 1,
+            ..*self
+        };
+        match child.scan_dir(&h, n.storage, &rel) {
             Ok(children) => {
                 n.children = children;
                 n.scanned = true;
@@ -345,9 +367,14 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
         if seen.iter().any(|s| canonical.starts_with(s)) {
             continue;
         }
-        if let Some(i) = seen.iter().position(|s| s.starts_with(&canonical)) {
-            seen.remove(i);
-            plan.roots.remove(i);
+        let mut i = 0;
+        while i < seen.len() {
+            if seen[i].starts_with(&canonical) {
+                seen.remove(i);
+                plan.roots.remove(i);
+            } else {
+                i += 1;
+            }
         }
         let pdir = match sys::open_dir_path(&canon_parent) {
             Ok(h) => h,
@@ -404,6 +431,7 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
             storages: Some(&storages),
             volume,
             root_path: &canon_parent,
+            depth: 0,
         };
         let Some(mut node) =
             scanner.scan_entry(&pdir, &wname, attrs, tag, size, storage, Path::new(""))
@@ -412,10 +440,11 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
             continue;
         };
         finalize(&mut node);
-        seen.push(canonical);
+        seen.push(canonical.clone());
         plan.roots.push(Root {
             given: path.clone(),
             parent: canon_parent,
+            canonical,
             node,
         });
     }
@@ -429,6 +458,7 @@ pub(super) fn rescan(
     dir: &Handle,
     storage: usize,
     rel: &Path,
+    depth: u32,
 ) -> std::io::Result<Vec<Node>> {
     let s = Scanner {
         ctx,
@@ -436,6 +466,7 @@ pub(super) fn rescan(
         storages: None,
         volume: 0,
         root_path: Path::new(""),
+        depth,
     };
     let mut children = s.scan_dir(dir, storage, rel)?;
     for c in &mut children {

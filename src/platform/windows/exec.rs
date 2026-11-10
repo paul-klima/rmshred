@@ -148,7 +148,13 @@ impl Exec<'_> {
             }
         };
         let (all_gone, keep) = if opaque {
-            match rescan(self.ctx, &h, n.storage, rel) {
+            match rescan(
+                self.ctx,
+                &h,
+                n.storage,
+                rel,
+                rel.components().count() as u32,
+            ) {
                 Ok(children) => {
                     self.sink.discovered(children.iter().map(count).sum());
                     let keep = children.iter().any(|c| c.keep);
@@ -199,7 +205,8 @@ impl Exec<'_> {
     /// Overwrite main and alternate data streams, truncate, rename, delete.
     fn shred(&self, parent: &Handle, n: &Node, h: &Handle) -> Result<u64, String> {
         let passes = self.ctx.opts.passes;
-        let stop = || self.ctx.interrupted();
+        // A first Ctrl-C lets the current file finish; a second one exits.
+        let stop = || false;
         let mut written = 0;
         let name = sys::wide(&n.name);
         for (stream, size) in sys::alternate_streams(h) {

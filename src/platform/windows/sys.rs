@@ -255,6 +255,15 @@ pub fn object_id(h: &Handle) -> std::io::Result<ObjectId> {
     })
 }
 
+pub fn link_count(h: &Handle) -> std::io::Result<u32> {
+    let mut bh: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // SAFETY: bh is a valid out-buffer.
+    if unsafe { GetFileInformationByHandle(h.0, &mut bh) } == 0 {
+        return Err(last_error());
+    }
+    Ok(bh.nNumberOfLinks)
+}
+
 pub fn attr_tag(h: &Handle) -> std::io::Result<(u32, u32)> {
     let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { zeroed() };
     let ok = unsafe {
