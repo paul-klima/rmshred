@@ -1,0 +1,6 @@
+# Worktrees
+.worktrees/
+target/
+
+# Local tool configuration
+.claude/
