@@ -4,6 +4,18 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [1.0.0-alpha.2] — Windows backend (untested on Windows)
+
+### Added
+- Windows backend: handle-relative `NtCreateFile` with `FILE_OPEN_REPARSE_POINT`, probe-open analysis (DELETE + write for secrets), lock holders via Restart Manager (also for running images), POSIX-semantics delete ignoring the read-only attribute (FAT fallback via `ReOpenFile`), backup/restore privileges when elevated, take-ownership as a reported last resort via `SetKernelObjectSecurity` (no inheritance propagation), ADS overwrite relative to the file handle, sparse ranges, seek-penalty SSD detection, cloud-folder warning, PowerShell quote-mangling detection.
+- Secrets that cannot be overwritten safely (other hard links, reparse-point storage) are deleted without overwriting and listed in the summary.
+- `scripts/wipe-disk.sh`: whole-device erase runbook (NVMe sanitize/format, ATA Secure Erase, blkdiscard, zero overwrite), plan-only unless `--execute` + typed serial.
+- Windows end-to-end test suite (`tests/windows.rs`), to be run on a Windows runner.
+
+### Fixed
+- Protected paths could be bypassed on Windows via 8.3 short names or `::$INDEX_ALLOCATION` (found in review before release): root names with `:` are refused and the real path of the opened root is checked.
+- Both platforms re-check the link count right before overwriting.
+
 ## [1.0.0-alpha.1] — Linux backend
 
 First release.

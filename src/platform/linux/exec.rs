@@ -229,6 +229,9 @@ impl Exec<'_> {
         if sys::object_id(&st) != n.id || sys::kind_of(&st) != Kind::File {
             return Err("changed since analysis, not touched".into());
         }
+        if st.stx_nlink > 1 {
+            return Err("gained hard links since analysis; not overwritten, kept".into());
+        }
         let file = FdTarget(&fd);
         let written = overwrite::overwrite(
             &file,
