@@ -224,20 +224,33 @@ fn check_exit_code_signals_blocked_entries() {
 }
 
 #[test]
-fn secret_is_overwritten_and_truncated_before_unlink() {
+fn secret_is_shredded_and_reported() {
     let t = tempfile::tempdir().unwrap();
     write(&t.path().join("d/id_ed25519"), "PRIVATE");
-    // A second hard link outside the target shows what happened to the inode.
-    fs::hard_link(t.path().join("d/id_ed25519"), t.path().join("alias")).unwrap();
+    let o = run(t.path(), &["-y", "--log", "rm.log", "d"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("shredded 1 file(s)"));
+    assert!(fs::read_to_string(t.path().join("rm.log"))
+        .unwrap()
+        .contains("shredded\td/id_ed25519"));
+    assert!(!t.path().join("d").exists());
+}
+
+#[test]
+fn hardlinked_secret_is_not_overwritten() {
+    // Review finding: overwriting a shared inode destroyed data outside the target.
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("outside.key"), "KEEP-ME");
+    fs::create_dir(t.path().join("d")).unwrap();
+    fs::hard_link(t.path().join("outside.key"), t.path().join("d/id_rsa")).unwrap();
     let o = run(t.path(), &["-y", "d"]);
     assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(
-        String::from_utf8_lossy(&o.stdout).contains("hard links"),
-        "hard link warning"
+    assert!(String::from_utf8_lossy(&o.stdout).contains("WITHOUT overwriting"));
+    assert_eq!(
+        fs::read_to_string(t.path().join("outside.key")).unwrap(),
+        "KEEP-ME"
     );
     assert!(!t.path().join("d").exists());
-    let md = fs::metadata(t.path().join("alias")).unwrap();
-    assert_eq!(md.len(), 0, "inode truncated after overwrite");
 }
 
 #[test]
@@ -253,9 +266,80 @@ fn plain_files_are_not_overwritten() {
 fn shred_all_overwrites_everything_when_forced() {
     let t = tempfile::tempdir().unwrap();
     write(&t.path().join("d/readme.txt"), "hello");
-    fs::hard_link(t.path().join("d/readme.txt"), t.path().join("alias")).unwrap();
-    assert_eq!(code(&run(t.path(), &["-y", "--shred-all=always", "d"])), 0);
-    assert_eq!(fs::metadata(t.path().join("alias")).unwrap().len(), 0);
+    write(&t.path().join("d/b.txt"), "world");
+    let o = run(t.path(), &["-y", "--shred-all=always", "d"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("shredded 2 file(s)"));
+}
+
+#[test]
+fn overlapping_roots_collapse_to_the_outermost() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("a/x/1"), "1");
+    write(&t.path().join("a/y/2"), "2");
+    let o = run(t.path(), &["-y", "a/x", "a/y", "a"]);
+    assert_eq!(
+        code(&o),
+        0,
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Analyzed a — 5 entries"));
+    assert!(!t.path().join("a").exists());
+}
+
+#[test]
+fn kept_entries_in_opaque_dirs_count_and_modes_are_restored() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("o/sub/keep"), "k");
+    write(&t.path().join("o/sub/gone"), "g");
+    chmod(&t.path().join("o/sub"), 0o000);
+    let o = run(t.path(), &["-y", "--exclude", "keep", "o"]);
+    assert_eq!(
+        code(&o),
+        1,
+        "something was kept: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let mode = fs::metadata(t.path().join("o/sub")).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o000, "original mode restored on a kept dir");
+    unlock(t.path());
+    assert!(t.path().join("o/sub/keep").exists());
+    assert!(!t.path().join("o/sub/gone").exists());
+}
+
+#[test]
+fn log_inside_target_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("d/x"), "x");
+    let o = run(t.path(), &["-y", "--log", "d/rm.log", "d"]);
+    assert_eq!(code(&o), 2);
+    assert!(t.path().join("d/x").exists());
+}
+
+#[test]
+fn very_deep_trees_do_not_overflow_the_stack() {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    let t = tempfile::tempdir().unwrap();
+    let mut dir =
+        rustix::fs::open(t.path(), OFlags::DIRECTORY | OFlags::RDONLY, Mode::empty()).unwrap();
+    mkdirat(&dir, "deep", Mode::from_raw_mode(0o755)).unwrap();
+    dir = openat(
+        &dir,
+        "deep",
+        OFlags::DIRECTORY | OFlags::RDONLY,
+        Mode::empty(),
+    )
+    .unwrap();
+    for _ in 0..3000 {
+        mkdirat(&dir, "d", Mode::from_raw_mode(0o755)).unwrap();
+        dir = openat(&dir, "d", OFlags::DIRECTORY | OFlags::RDONLY, Mode::empty()).unwrap();
+    }
+    drop(dir);
+    let o = run(t.path(), &["-y", "-q", "deep"]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!t.path().join("deep").exists());
 }
 
 #[test]

@@ -90,6 +90,7 @@ mod tests {
             roots: vec![Root {
                 given: "f".into(),
                 parent: ".".into(),
+                canonical: "/f".into(),
                 node: n,
             }],
             storages: vec![StorageInfo {

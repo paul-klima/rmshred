@@ -39,7 +39,12 @@ pub(super) struct Scanner<'a> {
     pub owners: &'a Owners,
     /// `None` during execution re-scans (opaque dirs): storage is inherited.
     pub storages: Option<&'a StorageCache>,
+    /// Nesting depth below the root (guards the recursion).
+    pub depth: u32,
 }
+
+/// Deeper trees are reported as blocked instead of risking the stack.
+pub(super) const MAX_DEPTH: u32 = 16_384;
 
 impl Scanner<'_> {
     fn is_root(&self) -> bool {
@@ -51,8 +56,11 @@ impl Scanner<'_> {
         if d.immutable {
             return (Some(Blocked::ParentImmutable), Fixes::empty());
         }
-        if self.is_root() || sys::access(dfd, c".", Access::WRITE_OK | Access::EXEC_OK) {
-            return (None, Fixes::empty());
+        match sys::access_r(dfd, c".", Access::WRITE_OK | Access::EXEC_OK) {
+            Ok(()) => return (None, Fixes::empty()),
+            Err(Errno::ROFS) => return (Some(Blocked::ReadOnlyFs), Fixes::empty()),
+            Err(_) if self.is_root() => return (None, Fixes::empty()),
+            Err(_) => {}
         }
         if d.outside {
             return (Some(Blocked::RootParentNotWritable), Fixes::empty());
@@ -137,6 +145,9 @@ impl Scanner<'_> {
         if sys::is_immutable(&stx) {
             n.block(Blocked::Immutable);
         }
+        if n.kind != Kind::Dir && sys::is_mount_root(&stx) {
+            n.block(Blocked::MountPoint); // bind-mounted file
+        }
 
         match n.kind {
             Kind::File => self.classify_file(dfd, name, &stx, &rel_str, &name_str, &mut n),
@@ -171,9 +182,20 @@ impl Scanner<'_> {
         if n.secret.is_none() {
             return;
         }
-        n.action = Action::Shred;
-        if self.is_root() || sys::access(dfd, name, Access::WRITE_OK) {
+        // Other hard links share the inode: overwriting would destroy data
+        // reachable outside the target. Delete the name only (reported).
+        if stx.stx_nlink > 1 {
             return;
+        }
+        n.action = Action::Shred;
+        match sys::access_r(dfd, name, Access::WRITE_OK) {
+            Ok(()) => return,
+            Err(Errno::ROFS) => {
+                n.block(Blocked::ReadOnlyFs);
+                return;
+            }
+            Err(_) if self.is_root() => return,
+            Err(_) => {}
         }
         if stx.stx_uid == self.euid && opts.fix {
             n.fixes.insert(Fixes::OWNER_WRITE);
@@ -200,9 +222,15 @@ impl Scanner<'_> {
         if sys::is_immutable(stx) {
             return; // entries of an immutable dir cannot be removed: not descended
         }
+        if self.depth >= MAX_DEPTH {
+            n.block(Blocked::Error {
+                message: format!("nested deeper than {MAX_DEPTH} levels"),
+            });
+            return;
+        }
         let own_fixable = stx.stx_uid == self.euid && self.ctx.opts.fix;
         let cfd = match sys::open_dir(dfd, name) {
-            Ok(fd) if self.is_root() || sys::access(&fd, c".", Access::EXEC_OK) => fd,
+            Ok(fd) if self.is_root() || sys::access_r(&fd, c".", Access::EXEC_OK).is_ok() => fd,
             Ok(_) | Err(Errno::ACCESS) => {
                 if own_fixable {
                     n.status = match &n.status {
@@ -252,6 +280,7 @@ impl Scanner<'_> {
             } else {
                 self.root_mnt
             },
+            depth: self.depth + 1,
             ..*self
         };
         match scanner.scan_dir(&cfd, &facts, rel) {
@@ -269,7 +298,9 @@ impl Scanner<'_> {
 
 /// Read the first bytes of a small file and look for secret markers.
 fn sniff_file(dfd: &OwnedFd, name: &CStr, stx: &Statx) -> Option<&'static str> {
-    let fd = sys::open_file_read(dfd, name).ok()?;
+    let fd = sys::open_file_read(dfd, name, true)
+        .or_else(|_| sys::open_file_read(dfd, name, false))
+        .ok()?;
     let s = sys::statx_fd(&fd).ok()?;
     if s.stx_ino != stx.stx_ino || sys::kind_of(&s) != Kind::File {
         return None;
@@ -284,7 +315,10 @@ fn sniff_file(dfd: &OwnedFd, name: &CStr, stx: &Statx) -> Option<&'static str> {
 /// Is `p` a path rm also refuses (`.`, `..`, `x/.`, `x/..`)?
 fn is_dot_path(p: &Path) -> bool {
     let b = p.as_os_str().as_bytes();
-    let b = b.strip_suffix(b"/").unwrap_or(b);
+    let mut b = b;
+    while b.len() > 1 && b.ends_with(b"/") {
+        b = &b[..b.len() - 1];
+    }
     b == b"." || b == b".." || b.ends_with(b"/.") || b.ends_with(b"/..")
 }
 
@@ -345,9 +379,14 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
         if seen.iter().any(|s| canonical.starts_with(s)) {
             continue;
         }
-        if let Some(i) = seen.iter().position(|s| s.starts_with(&canonical)) {
-            seen.remove(i);
-            plan.roots.remove(i);
+        let mut i = 0;
+        while i < seen.len() {
+            if seen[i].starts_with(&canonical) {
+                seen.remove(i);
+                plan.roots.remove(i);
+            } else {
+                i += 1;
+            }
         }
 
         let Ok(pstx) = sys::statx_fd(&pfd) else {
@@ -369,6 +408,7 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
             root_mnt: stx.stx_mnt_id,
             owners: &owners,
             storages: Some(&storages),
+            depth: 0,
         };
         let (parent_block, _) = scanner.dir_policy(&pfd, &parent_facts);
         let rel = PathBuf::new();
@@ -382,10 +422,11 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
             node.block(Blocked::MountPoint);
         }
         finalize(&mut node);
-        seen.push(canonical);
+        seen.push(canonical.clone());
         plan.roots.push(Root {
             given: path.clone(),
             parent,
+            canonical,
             node,
         });
     }
@@ -398,6 +439,7 @@ pub(super) fn rescan(
     ctx: &Ctx,
     owners: &Owners,
     root_mnt: u64,
+    depth: u32,
     dfd: &OwnedFd,
     facts: &DirFacts,
     rel: &Path,
@@ -408,6 +450,7 @@ pub(super) fn rescan(
         root_mnt,
         owners,
         storages: None,
+        depth,
     };
     let (mut children, fixes) = s.scan_dir(dfd, facts, rel)?;
     for c in &mut children {
@@ -422,7 +465,7 @@ mod tests {
 
     #[test]
     fn dot_paths_are_refused() {
-        for p in [".", "..", "a/.", "a/..", "./", "../"] {
+        for p in [".", "..", "a/.", "a/..", "./", "../", "x/.//", "..//"] {
             assert!(is_dot_path(Path::new(p)), "{p}");
         }
         for p in ["a", ".a", "a/.b", "..a"] {

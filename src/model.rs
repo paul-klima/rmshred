@@ -137,6 +137,8 @@ pub enum Blocked {
     Locked { holders: Vec<String> },
     /// A mount point: its contents are processed, the mount point stays.
     MountPoint,
+    /// The filesystem is mounted read-only.
+    ReadOnlyFs,
     /// Removing the root itself needs write access to its parent, which is
     /// outside the target and is never changed.
     RootParentNotWritable,
@@ -160,6 +162,7 @@ impl Blocked {
             Blocked::Locked { holders } if holders.is_empty() => "locked by another process".into(),
             Blocked::Locked { holders } => format!("locked by {}", holders.join(", ")),
             Blocked::MountPoint => "mount point".into(),
+            Blocked::ReadOnlyFs => "read-only filesystem".into(),
             Blocked::RootParentNotWritable => "parent of target not writable".into(),
             Blocked::Error { message } => message.clone(),
         }
@@ -188,6 +191,7 @@ impl Blocked {
             }
             Blocked::Locked { .. } => "close the listed program(s), then re-check".into(),
             Blocked::MountPoint => "unmount it first if it should go too".into(),
+            Blocked::ReadOnlyFs => "remount the filesystem read-write".into(),
             Blocked::RootParentNotWritable => {
                 "only the contents are removed; remove the empty directory yourself".into()
             }
@@ -272,6 +276,8 @@ pub struct Root {
     pub given: PathBuf,
     /// The directory containing the root; operations are anchored there.
     pub parent: PathBuf,
+    /// Resolved absolute path (parent canonicalized, last component as given).
+    pub canonical: PathBuf,
     pub node: Node,
 }
 
