@@ -62,9 +62,9 @@ pub struct Summary {
     pub opaque: Group,
     pub skip: BTreeMap<&'static str, usize>,
     pub kept_dirs: usize,
-    /// Secrets with other hard links: deleted without overwriting.
-    pub hardlinked_secrets: Vec<String>,
-    pub hardlinked_count: usize,
+    /// Secrets deleted without overwriting (`Node::shred_skipped`).
+    pub unshredded_secrets: Vec<String>,
+    pub unshredded_count: usize,
 }
 
 impl Summary {
@@ -111,11 +111,11 @@ fn add(s: &mut Summary, n: &Node, p: &Path) {
     match cat {
         Category::Delete => {
             s.delete += 1;
-            if n.secret.is_some() && n.nlink > 1 {
-                s.hardlinked_count += 1;
-                if s.hardlinked_secrets.len() < SAMPLES {
-                    s.hardlinked_secrets
-                        .push(format!("{} ({} links)", p.display(), n.nlink));
+            if let Some(why) = &n.shred_skipped {
+                s.unshredded_count += 1;
+                if s.unshredded_secrets.len() < SAMPLES {
+                    s.unshredded_secrets
+                        .push(format!("{} ({why})", p.display()));
                 }
             }
         }
@@ -257,6 +257,9 @@ pub fn render(
             "contain skipped or blocked entries".into(),
         )?;
     }
+    for w in &plan.warnings {
+        writeln!(out, "  {} {w}", style.yellow("⚠"))?;
+    }
     // Storage warnings for secrets (decision 9).
     let mut warned = false;
     for (idx, count) in &s.shred_storage {
@@ -276,13 +279,13 @@ pub fn render(
             )?;
         }
     }
-    if s.hardlinked_count > 0 {
+    if s.unshredded_count > 0 {
         writeln!(
             out,
-            "  {} {} secret(s) have other hard links: deleted WITHOUT overwriting (the content stays reachable under the other names): {}",
+            "  {} {} secret(s) deleted WITHOUT overwriting: {}",
             style.yellow("⚠"),
-            s.hardlinked_count,
-            s.hardlinked_secrets.join(", ")
+            s.unshredded_count,
+            s.unshredded_secrets.join(", ")
         )?;
     }
     Ok(())

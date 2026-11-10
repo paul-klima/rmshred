@@ -185,6 +185,10 @@ impl Scanner<'_> {
         // Other hard links share the inode: overwriting would destroy data
         // reachable outside the target. Delete the name only (reported).
         if stx.stx_nlink > 1 {
+            n.shred_skipped = Some(format!(
+                "{} hard links: the content stays reachable under the other names",
+                stx.stx_nlink
+            ));
             return;
         }
         n.action = Action::Shred;

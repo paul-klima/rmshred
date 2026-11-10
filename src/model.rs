@@ -72,8 +72,11 @@ impl Fixes {
     pub const DIR_READ: Fixes = Fixes(4);
     /// Windows: clear the read-only attribute (only needed for overwriting).
     pub const CLEAR_READONLY: Fixes = Fixes(8);
-    /// Windows: use backup/restore privileges, take ownership and grant DELETE.
+    /// Windows: take ownership and replace the DACL (last resort, elevated).
     pub const TAKE_OWNERSHIP: Fixes = Fixes(16);
+    /// Windows: open with backup intent (backup/restore privileges, elevated);
+    /// bypasses the ACL without changing it.
+    pub const ELEVATED: Fixes = Fixes(32);
 
     pub const fn empty() -> Self {
         Fixes(0)
@@ -106,8 +109,11 @@ impl Fixes {
         if self.contains(Self::CLEAR_READONLY) {
             v.push("clear read-only attribute");
         }
+        if self.contains(Self::ELEVATED) {
+            v.push("elevated access (backup/restore privilege)");
+        }
         if self.contains(Self::TAKE_OWNERSHIP) {
-            v.push("elevated access / take ownership");
+            v.push("take ownership + replace ACL");
         }
         v
     }
@@ -223,6 +229,9 @@ pub struct Node {
     pub status: Status,
     pub fixes: Fixes,
     pub secret: Option<SecretReason>,
+    /// A secret that is deleted WITHOUT overwriting, and why (other hard
+    /// links, data stored outside the file, …). Always reported.
+    pub shred_skipped: Option<String>,
     /// Index into [`Plan::storages`].
     pub storage: usize,
     /// For directories: were the children scanned? (false for skipped,
@@ -245,6 +254,7 @@ impl Node {
             status: Status::Ready,
             fixes: Fixes::empty(),
             secret: None,
+            shred_skipped: None,
             storage: 0,
             scanned: false,
             children: Vec::new(),
@@ -289,6 +299,8 @@ pub struct Plan {
     pub root_errors: Vec<(PathBuf, String)>,
     /// Roots that do not exist (ignored with `--force`, like rm).
     pub missing: Vec<PathBuf>,
+    /// Plan-wide warnings (e.g. cloud-synced folders).
+    pub warnings: Vec<String>,
 }
 
 /// Compute `keep` for every node: an entry stays if it is skipped or

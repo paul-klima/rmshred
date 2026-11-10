@@ -21,6 +21,8 @@ pub struct Report {
     /// Entries intentionally left (blocked, skipped, kept directories),
     /// including ones discovered in opaque directories.
     pub kept: AtomicU64,
+    /// Windows: entries whose owner/ACL was replaced (last resort).
+    pub ownership_changed: AtomicU64,
     pub interrupted: AtomicBool,
     pub failures: Mutex<Vec<(PathBuf, String)>>,
 }
@@ -118,6 +120,16 @@ impl Sink {
         self.report.kept.fetch_add(1, Ordering::Relaxed);
         self.log_line("kept", rel, why);
         self.tick();
+    }
+
+    /// Windows last resort: owner and DACL were replaced. Always logged and
+    /// reported, even if the entry is deleted afterwards.
+    pub fn ownership_changed(&self, rel: &Path) {
+        self.report
+            .ownership_changed
+            .fetch_add(1, Ordering::Relaxed);
+        self.log_line("ownership-changed", rel, "");
+        self.println(&format!("ownership taken: {}", rel.display()));
     }
 
     pub fn not_reached(&self, n: u64) {

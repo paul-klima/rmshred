@@ -2,7 +2,7 @@
 
 **Robust `rm -rf` for Linux and Windows.** rmshred analyzes everything below the given paths first and tells you what will happen — including what *cannot* be removed with your current rights, why, and what to do about it. Nothing changes before you confirm. Detected secret files are overwritten before they are deleted, with an honest statement of how effective that is on your storage.
 
-> Status: **1.0.0-alpha** — Linux backend complete; Windows backend in progress (see [design](docs/design.md), M2).
+> Status: **1.0.0-alpha** — Linux backend complete and tested. Windows backend complete but **not yet executed on Windows** (cross-compiled and reviewed only); use with care and run `--check` first.
 
 ## Why
 
@@ -64,6 +64,16 @@ For whole disks (e.g. returning a rented server) file-level tools are the wrong 
 - Refused targets: `/`, volume roots, system directories and their direct children, your home directory, its ancestors and other users' homes, and paths configured in `[protect]`.
 - No crossing into other filesystems / mount points unless `--cross-fs`.
 - Ctrl-C during analysis exits immediately; during deletion it finishes the current entries and reports what is left (exit 130).
+
+## Windows
+
+- All operations are relative to open directory handles (`NtCreateFile`); paths longer than `MAX_PATH` work without `\\?\` tricks, and junctions/symlinks are removed, never followed.
+- Deletion uses POSIX semantics and ignores the read-only attribute, so read-only `.git` objects go away and no "delete pending" leftovers block the parent directory (Windows 10 1809 / Server 2019 or newer).
+- The analysis probe-opens every entry with the access the deletion needs; ACL denials and files **locked by other processes are reported before anything is deleted, with the process name and PID** (Restart Manager). Running `.exe`/`.dll` files are detected the same way.
+- Elevated (Administrator): entries the ACL denies are opened with backup/restore privileges, without changing their ACL. Only if that fails, ownership is taken and the ACL replaced — always reported and logged. `--no-take-ownership` turns both off.
+- Cloud-synced folders (OneDrive, Nextcloud) are detected: deleting there also deletes in the cloud. Placeholders are never downloaded (no content sniffing, no overwrite).
+- Secrets: alternate data streams are overwritten too; NTFS-compressed files and ReFS are reported as "ineffective" storage. SSDs are detected via the seek-penalty property (not WMI).
+- PowerShell: a quoted path ending in a backslash (`'.\Dir Name\'`) is mangled by PowerShell; rmshred detects this and explains it.
 
 ## Exit codes
 
