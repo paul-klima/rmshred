@@ -44,7 +44,7 @@ Most ways a plain `rm -rf` fails on a large tree are knowable up front: a parent
 ### 2.1 CLI
 
 ```text
-rmshred  <PATH>...                 analyze → summary → confirm → execute
+rmshred  <PATH>...                 analyze → preview → confirm → execute
 rmshred  --check <PATH>...         analyze only (alias --dry-run); exit 0 = plan complete, 3 = blocked entries
 rmshred  <PATH>... --yes / -y      skip the prompt (required when stdin is not a TTY)
 
@@ -85,7 +85,8 @@ Output
   -vv                              every entry (sorted), and every action during execution
   --git                            also run `git status` in repos inside the targets (opt-in:
                                    runs code a repo may configure; refused when elevated)
-  -q, --color, --log <FILE>        (log mode 0600, full relative paths, records skips)
+  --color <auto|always|never>      colour by meaning (auto: terminal and no NO_COLOR)
+  -q, --log <FILE>                 (log mode 0600, full relative paths, records skips)
   --plan-out <FILE.json>           write the analysed plan (for review / audit)
   --config <FILE>                  alternative config file
   --no-config                      read no config file at all
@@ -127,6 +128,8 @@ Warnings are printed last, next to the prompt. The data is free: `statx` already
 
 **Git check.** By default rmshred only *reads* `.git/config`, loose refs and `packed-refs` (≤ 20 repos): no remote, branches whose upstream ref differs or is missing, `refs/stash`. It never runs git by default, because git can execute code configured inside a repository (`core.fsmonitor`, clean filters) — and the trees people delete are often downloaded ones. `--git` adds `git status` (fsmonitor disabled, optional locks off, 3 s timeout per repo) and is refused when elevated.
 
+**Colour** carries meaning only, so the eye lands on what is deleted, how big it is and what is risky: target line and total size bold; sizes by share of the total (≥ 25 % bold, < 1 % dim); folders blue, links cyan; the directory part of paths dim; ages < 10 min yellow, > 1 day dim; tree lines and counts dim; red ⚠ for work or data that may exist nowhere else (unpushed git work, other users' files), yellow ⚠ for the rest. Cells are padded before they are painted, and wrapping measures the visible width, so escape codes never shift columns. No colour unless stdout is a terminal (or `--color=always`); `NO_COLOR` is honoured.
+
 **Levels.** Default as above. `-v` replaces the contents line with a size tree (children ≥ 2 % of the target, expanded when ≥ 10 %, depth ≤ 4, ≤ 50 lines) and adds largest/newest files, file types and owners. `-vv` prints every entry sorted by path first (closing the pipe, e.g. `| head`, is not an error).
 
 
@@ -161,6 +164,10 @@ struct Node {
     name: OsString,                // never lossy-converted
     kind: Kind,                    // File | Dir | Link | Special (FIFO/dev/sock)
     id: ObjectId,                  // Unix: (st_dev, st_ino); Windows: (volume serial, 128-bit file id)
+    size: u64, disk: u64,          // apparent size (files) / allocated bytes on disk
+    mtime: i64,                    // last modification (preview: newest change, recent files)
+    nlink: u32,                    // hard links: freed space and secrets with other names
+    foreign: Option<u32>,          // owner uid if not the running user (Linux)
     action: Action,                // Delete | Shred | Skip(reason)
     status: Status,                // Ready | Blocked(reason + remedy) | Opaque
     fixes: Fixes,                  // permission changes needed first (chmod, read-only, elevation, ownership)
@@ -298,7 +305,11 @@ src/
   storage.rs         storage classes                                                    ← shared
   protect.rs         protected targets                                                  ← shared
   overwrite.rs       pass engine over a `Target` (ranges, write, sync)                  ← shared
-  summary.rs, report.rs, ui.rs   aggregation, JSON plan, result counters, log, prompts  ← shared
+  summary.rs         aggregation (sizes on disk, what goes / stays), JSON plan        ← shared
+  preview.rs         the pre-delete preview: default, -v tree, -vv list, colour        ← shared
+  vcs.rs             git repos inside the targets (read-only check; `--git` status)    ← shared
+  elevate.rs         [e]: when to offer it, child command line, run via sudo (Linux)
+  report.rs, ui.rs   result counters, log, prompts, colours                            ← shared
   platform/
     linux/           rustix: statx/openat/unlinkat/renameat2, getdents, sysfs storage
     windows/         windows-sys: NtCreateFile, probe-open, POSIX delete, Restart Manager,
@@ -346,6 +357,7 @@ src/
 | **M2** | Windows backend | handle-relative scan, probe-open, Restart Manager lock holders, POSIX delete with read-only ignore, reparse-tag handling, privileges / take-ownership | the Windows suite is green on a Windows runner; manual test on a managed machine |
 | **M3** | Disk wipe runbook | `scripts/wipe-disk.sh` (§9) | plan output verified; erase methods exercised on real hardware |
 | **M4** | Polish | `-j` HDD default, benchmarks in CI, docs match `--help` and behaviour | — |
+| — | Preview & elevation (released in 1.0.0) | preview (default / `-v` / `-vv`), size on disk, git check, colour; `[e]` re-run via sudo | done on Linux; `[e]` still to be run with a real sudo |
 
 ---
 
@@ -364,6 +376,8 @@ src/
 | 9 | Behaviour on storage where overwriting doesn't help | Secrets are always overwritten, with a warning; `--shred-all` is downgraded (best-effort → ask, ineffective → plain delete), with `--shred-all=always` to force (see §3.4). |
 | 10 | Hard-linked secrets | **Deleted without overwriting** and listed in the summary: the shared content may be reachable outside the target. |
 | 11 | Entries only root can remove (Linux) | **Offer `[e]`** at the blocked prompt: re-run the whole command via sudo (or `doas` / `run0`); nothing is deleted first, root re-analyzes and asks again. Config and home protection are passed explicitly (`--config`/`--no-config`, `--protect`). See §2.2. |
+| 12 | Git work inside a target | **Read `.git` only by default** (no remote, unpushed branches, stashes); never run git unless `--git`, because git can execute code configured inside a repository. `--git` is refused when elevated. See §2.2. |
+| 13 | Which size the preview shows | **Allocated size on disk** (like `du`), hard links counted once and only when every name is removed; the apparent size only when it differs by > 20 %. Labelled "on disk", never "frees". |
 
 ---
 

@@ -41,6 +41,11 @@ pub mod exit {
         rmshred first analyzes everything below the given paths and shows what will happen — \
         including entries that cannot be removed with your current rights and why. Nothing is \
         changed before you confirm. Directories are always removed recursively.\n\n\
+        The preview shows per target the full path, whether it is gone afterwards, the size on \
+        disk, the newest change and the contents by size, followed by warnings (unpushed git \
+        work, recent changes, other users' files, space that is not freed). -v adds a size \
+        tree, -vv lists every entry. On Linux, entries only root can remove can be handled by \
+        re-running elevated ([e] at the prompt).\n\n\
         Detected secret files (keys, .env, credentials, …) are overwritten (3 random passes + \
         1 zero pass, like `shred -n 3 -z -u`) before they are deleted. How effective that is \
         depends on the storage (HDD: effective; SSD: best-effort; copy-on-write: ineffective) \
@@ -121,7 +126,8 @@ pub struct Args {
     pub verbose: u8,
 
     /// Also run `git status` in git repos inside the targets to find
-    /// uncommitted changes. Runs git there: only for repos you trust
+    /// uncommitted changes. Runs git there: only for repos you trust.
+    /// Refused when running as root / Administrator
     #[arg(long)]
     pub git: bool,
 
@@ -129,6 +135,7 @@ pub struct Args {
     #[arg(short, long, conflicts_with = "verbose")]
     pub quiet: bool,
 
+    /// Colour output: auto (only on a terminal and without NO_COLOR), always, never
     #[arg(long, value_name = "WHEN", default_value = "auto", value_parser = ["auto", "always", "never"])]
     pub color: String,
 
