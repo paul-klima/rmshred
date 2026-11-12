@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use crate::model::{Blocked, Kind, Node, Plan, Root, Status};
 use crate::storage::StorageClass;
 use crate::summary::{category, goes, Category, Summary, RECENT_SECS};
-use crate::ui::{human_bytes, Style};
+use crate::ui::{human_bytes, pad_right, visible_width, Style};
 use crate::vcs::Repos;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -88,7 +88,7 @@ pub fn render(v: &View, out: &mut impl Write) -> io::Result<()> {
             out,
             "{}  {}",
             st.bold("Total"),
-            counts_line(s.files, s.dirs, s.others, s.freed, s.freed_apparent)
+            counts_line(st, s.files, s.dirs, s.others, s.freed, s.freed_apparent)
         )?;
     }
     writeln!(out)?;
@@ -143,7 +143,7 @@ fn render_root(v: &View, root: &Root, out: &mut impl Write) -> io::Result<()> {
             let target = std::fs::read_link(&root.canonical)
                 .map(|t| t.display().to_string())
                 .unwrap_or_else(|_| "?".into());
-            writeln!(out, "{} {path} → {target}", st.bold("Delete"))?;
+            writeln!(out, "{}", st.bold(&format!("Delete {path} → {target}")))?;
             writeln!(
                 out,
                 "  only the link is removed; {target} and its contents stay"
@@ -151,8 +151,8 @@ fn render_root(v: &View, root: &Root, out: &mut impl Write) -> io::Result<()> {
             return Ok(());
         }
         Kind::File | Kind::Special => {
-            writeln!(out, "{} {path}  {fate}", st.bold("Delete"))?;
-            let mut parts = vec![size_text(n.disk, n.size)];
+            writeln!(out, "{}  {fate}", st.bold(&format!("Delete {path}")))?;
+            let mut parts = vec![st.bold(&size_text(n.disk, n.size))];
             if n.mtime > 0 {
                 parts.push(format!("modified {}", age(v.summary.now, n.mtime)));
             }
@@ -161,20 +161,26 @@ fn render_root(v: &View, root: &Root, out: &mut impl Write) -> io::Result<()> {
         }
         Kind::Dir => {}
     }
-    writeln!(out, "{} {path}/  {fate}", st.bold("Delete"))?;
+    writeln!(out, "{}  {fate}", st.bold(&format!("Delete {path}/")))?;
     writeln!(
         out,
         "  {}",
-        counts_line(rs.files, rs.dirs, rs.others, rs.freed, rs.freed_apparent)
+        counts_line(
+            st,
+            rs.files,
+            rs.dirs,
+            rs.others,
+            rs.freed,
+            rs.freed_apparent
+        )
     )?;
     if let Some((t, p)) = &rs.newest {
-        let recent = *t >= v.summary.now - RECENT_SECS;
-        let text = format!(
-            "newest change: {}  {}",
-            age(v.summary.now, *t),
-            strip_root(p)
-        );
-        writeln!(out, "  {}", if recent { st.yellow(&text) } else { text })?;
+        writeln!(
+            out,
+            "  newest change: {}  {}",
+            age_cell(st, v.summary.now, *t, 0),
+            path_cell(st, strip_root(p))
+        )?;
     }
     if !n.scanned {
         writeln!(out, "  contents: not listable yet (made readable first)")?;
@@ -186,17 +192,24 @@ fn render_root(v: &View, root: &Root, out: &mut impl Write) -> io::Result<()> {
     } else if v.level >= Level::Enriched {
         render_tree(v, n, total.disk, out)
     } else {
-        render_contents(st, n, out)
+        render_contents(st, n, total.disk, out)
     }
 }
 
 /// "1,234 files · 56 dirs · 412.0 MiB on disk (389.0 MiB apparent)"
-fn counts_line(files: usize, dirs: usize, others: usize, disk: u64, apparent: u64) -> String {
+fn counts_line(
+    st: &Style,
+    files: usize,
+    dirs: usize,
+    others: usize,
+    disk: u64,
+    apparent: u64,
+) -> String {
     let mut parts = vec![plural(files, "file", "files"), plural(dirs, "dir", "dirs")];
     if others > 0 {
         parts.push(plural(others, "link/special", "links/special"));
     }
-    parts.push(size_text(disk, apparent));
+    parts.push(st.bold(&size_text(disk, apparent)));
     parts.join(" · ")
 }
 
@@ -220,7 +233,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The top-level children of a directory target, largest first.
-fn render_contents(st: &Style, n: &Node, out: &mut impl Write) -> io::Result<()> {
+fn render_contents(st: &Style, n: &Node, total: u64, out: &mut impl Write) -> io::Result<()> {
     let mut kids: Vec<(&Node, Agg)> = n.children.iter().map(|c| (c, subtree(c))).collect();
     kids.sort_by_key(|(c, a)| (Reverse(a.disk), Reverse(a.entries), c.name.clone()));
     const SHOW: usize = 6;
@@ -228,17 +241,25 @@ fn render_contents(st: &Style, n: &Node, out: &mut impl Write) -> io::Result<()>
         .iter()
         .take(SHOW)
         .map(|(c, a)| {
-            let mark = if a.stays > 0 { " ✗" } else { "" };
-            format!("{} {}{mark}", display_name(c), human_bytes(a.disk))
+            let mark = if a.stays > 0 {
+                format!(" {}", st.red("✗"))
+            } else {
+                String::new()
+            };
+            format!(
+                "{} {}{mark}",
+                name_cell(st, c),
+                size_cell(st, a.disk, total, 0)
+            )
         })
         .collect();
     if kids.len() > SHOW {
         let rest = &kids[SHOW..];
-        items.push(format!(
+        items.push(st.dim(&format!(
             "… {} more ({})",
             rest.len(),
             human_bytes(rest.iter().map(|(_, a)| a.disk).sum())
-        ));
+        )));
     }
     wrap(out, "  contents: ", &items)?;
     if kids.iter().any(|(_, a)| a.stays > 0) {
@@ -249,11 +270,11 @@ fn render_contents(st: &Style, n: &Node, out: &mut impl Write) -> io::Result<()>
 
 /// Write `items` joined by " · ", wrapped at [`WIDTH`] under `prefix`.
 fn wrap(out: &mut impl Write, prefix: &str, items: &[String]) -> io::Result<()> {
-    let indent = " ".repeat(prefix.chars().count());
+    let indent = " ".repeat(visible_width(prefix));
     let mut line = prefix.to_string();
     for (i, it) in items.iter().enumerate() {
         let sep = if i == 0 { "" } else { " · " };
-        if i > 0 && line.chars().count() + sep.len() + it.chars().count() > WIDTH {
+        if i > 0 && visible_width(&line) + 3 + visible_width(it) > WIDTH {
             writeln!(out, "{line}")?;
             line = format!("{indent}{it}");
         } else {
@@ -290,22 +311,25 @@ fn render_small(v: &View, root: &Root, out: &mut impl Write) -> io::Result<()> {
         .max()
         .unwrap_or(0)
         .min(48);
+    let st = v.style;
+    let total = subtree(&root.node).disk;
     for (name, (_, n)) in names.iter().zip(rows) {
+        let name = if n.kind == Kind::Dir {
+            st.blue(name)
+        } else {
+            path_cell(st, name)
+        };
         writeln!(
             out,
-            "    {:<w$} {:>10}  {:<14} {}",
-            name,
+            "    {} {}  {} {}",
+            pad_right(&name, w),
             if n.kind == Kind::Dir {
-                String::new()
+                " ".repeat(10)
             } else {
-                human_bytes(n.disk)
+                size_cell(st, n.disk, total, 10)
             },
-            if n.mtime > 0 {
-                age(v.summary.now, n.mtime)
-            } else {
-                String::new()
-            },
-            tag(v.style, n, false)
+            age_cell(st, v.summary.now, n.mtime, 14),
+            tag(st, n, false)
         )?;
     }
     Ok(())
@@ -326,11 +350,14 @@ fn render_tree(v: &View, n: &Node, total: u64, out: &mut impl Write) -> io::Resu
         expand: (total / 10).max(1),
     };
     let mut lines = 0usize;
+    #[allow(clippy::too_many_arguments)]
     fn rec(
+        st: &Style,
         n: &Node,
         prefix: &str,
         depth: usize,
         lim: &Limits,
+        total: u64,
         lines: &mut usize,
         out: &mut dyn Write,
     ) -> io::Result<()> {
@@ -354,19 +381,23 @@ fn render_tree(v: &View, n: &Node, total: u64, out: &mut impl Write) -> io::Resu
                 return Ok(());
             }
             let last = i + 1 == count;
-            let mark = if a.stays > 0 { "  ✗" } else { "" };
+            let mark = if a.stays > 0 {
+                format!("  {}", st.red("✗"))
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "  {:>10} {:>9}  {prefix}{}{}{mark}",
-                human_bytes(a.disk),
-                thousands(a.entries),
-                if last { "└─ " } else { "├─ " },
-                display_name(c)
+                "  {} {}  {}{}{mark}",
+                size_cell(st, a.disk, total, 10),
+                st.dim(&format!("{:>9}", thousands(a.entries))),
+                st.dim(&format!("{prefix}{}", if last { "└─ " } else { "├─ " })),
+                name_cell(st, c)
             )?;
             *lines += 1;
             if c.kind == Kind::Dir && depth + 1 < DEPTH && a.disk >= lim.expand {
                 let next = format!("{prefix}{}", if last { "   " } else { "│  " });
-                rec(c, &next, depth + 1, lim, lines, out)?;
+                rec(st, c, &next, depth + 1, lim, total, lines, out)?;
             }
         }
         if !rest.is_empty() && *lines < MAX_LINES {
@@ -374,22 +405,89 @@ fn render_tree(v: &View, n: &Node, total: u64, out: &mut impl Write) -> io::Resu
             let entries: usize = rest.iter().map(|(_, a)| a.entries).sum();
             writeln!(
                 out,
-                "  {:>10} {:>9}  {prefix}└─ … {} more",
-                human_bytes(disk),
-                thousands(entries),
-                rest.len()
+                "  {} {}",
+                size_cell(st, disk, total, 10),
+                st.dim(&format!(
+                    "{:>9}  {prefix}└─ … {} more",
+                    thousands(entries),
+                    rest.len()
+                ))
             )?;
             *lines += 1;
         }
         Ok(())
     }
-    let _ = v;
-    writeln!(out, "  {:>10} {:>9}", "on disk", "entries")?;
-    rec(n, "", 0, &lim, &mut lines, out)?;
+    let st = v.style;
+    writeln!(
+        out,
+        "  {}",
+        st.dim(&format!("{:>10} {:>9}", "on disk", "entries"))
+    )?;
+    rec(st, n, "", 0, &lim, total, &mut lines, out)?;
     if lines >= MAX_LINES {
-        writeln!(out, "  … (tree truncated; -vv lists every entry)")?;
+        writeln!(
+            out,
+            "  {}",
+            st.dim("… (tree truncated; -vv lists every entry)")
+        )?;
     }
     Ok(())
+}
+
+// ----------------------------------------------------------- colour cells
+//
+// Colour carries meaning only: big items stand out, structure is dimmed,
+// folders are blue, fresh changes yellow. Cells are padded before painting
+// so escape codes never shift columns.
+
+/// A size, right-aligned to `width`, emphasised by its share of `total`:
+/// ≥ 25 % bold, < 1 % dim.
+fn size_cell(st: &Style, bytes: u64, total: u64, width: usize) -> String {
+    let text = format!("{:>width$}", human_bytes(bytes));
+    if total == 0 {
+        text
+    } else if bytes >= total / 4 {
+        st.bold(&text)
+    } else if bytes < total / 100 {
+        st.dim(&text)
+    } else {
+        text
+    }
+}
+
+/// An entry name: folders blue, links cyan.
+fn name_cell(st: &Style, n: &Node) -> String {
+    let name = display_name(n);
+    match n.kind {
+        Kind::Dir => st.blue(&name),
+        Kind::Link => st.cyan(&name),
+        _ => name,
+    }
+}
+
+/// A path with its directory part dimmed, so the name reads first.
+fn path_cell(st: &Style, p: &str) -> String {
+    let trimmed = p.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(i) => format!("{}{}", st.dim(&p[..=i]), &p[i + 1..]),
+        None => p.to_string(),
+    }
+}
+
+/// A relative age, right-aligned to `width`: < 10 min yellow, older than a
+/// day dim.
+fn age_cell(st: &Style, now: i64, t: i64, width: usize) -> String {
+    if t <= 0 {
+        return " ".repeat(width);
+    }
+    let text = format!("{:>width$}", age(now, t));
+    if t >= now - RECENT_SECS {
+        st.yellow(&text)
+    } else if t < now - 86_400 {
+        st.dim(&text)
+    } else {
+        text
+    }
 }
 
 fn display_name(n: &Node) -> String {
@@ -601,14 +699,24 @@ fn render_enriched(plan: &Plan, s: &Summary, st: &Style, out: &mut impl Write) -
     if !largest.is_empty() {
         writeln!(out, "  {}", st.bold("largest files"))?;
         for (b, p) in &largest {
-            writeln!(out, "    {:>10}  {p}", human_bytes(*b))?;
+            writeln!(
+                out,
+                "    {}  {}",
+                size_cell(st, *b, s.freed, 10),
+                path_cell(st, p)
+            )?;
         }
     }
     let newest = newest.into_sorted();
     if !newest.is_empty() {
         writeln!(out, "  {}", st.bold("newest files"))?;
         for (t, p) in &newest {
-            writeln!(out, "    {:>14}  {p}", age(s.now, *t))?;
+            writeln!(
+                out,
+                "    {}  {}",
+                age_cell(st, s.now, *t, 14),
+                path_cell(st, p)
+            )?;
         }
     }
     let mut types: Vec<(String, (usize, u64))> = types.into_iter().collect();
@@ -617,7 +725,13 @@ fn render_enriched(plan: &Plan, s: &Summary, st: &Style, out: &mut impl Write) -
         let shown: Vec<String> = types
             .iter()
             .take(8)
-            .map(|(e, (c, b))| format!("{e} {} ({})", thousands(*c), human_bytes(*b)))
+            .map(|(e, (c, b))| {
+                format!(
+                    "{} {}",
+                    st.cyan(e),
+                    st.dim(&format!("{} ({})", thousands(*c), human_bytes(*b)))
+                )
+            })
             .collect();
         writeln!(out, "  {}", st.bold("file types"))?;
         wrap(out, "    ", &shown)?;
@@ -652,6 +766,8 @@ fn extension(name: &std::ffi::OsStr) -> String {
 fn render_warnings(v: &View, out: &mut impl Write) -> io::Result<()> {
     let (plan, s, st) = (v.plan, v.summary, v.style);
     let warn = st.yellow("⚠");
+    // Work or data that may exist nowhere else.
+    let danger = st.red("⚠");
     let mut lines: Vec<String> = Vec::new();
     for w in &plan.warnings {
         lines.push(format!("{warn} {w}"));
@@ -671,14 +787,14 @@ fn render_warnings(v: &View, out: &mut impl Write) -> io::Result<()> {
             }
         }
         lines.push(format!(
-            "{warn} git repo {}: {}",
-            r.rel.display(),
+            "{danger} git repo {}: {}",
+            st.bold(&r.rel.display().to_string()),
             what.join("; ")
         ));
     }
     if with_issues.len() > cap {
         lines.push(format!(
-            "{warn} … {} more git repos with unpushed work (-v lists them)",
+            "{danger} … {} more git repos with unpushed work (-v lists them)",
             with_issues.len() - cap
         ));
     }
@@ -726,7 +842,7 @@ fn render_warnings(v: &View, out: &mut impl Write) -> io::Result<()> {
             })
             .collect();
         lines.push(format!(
-            "{warn} {} entr{} owned by other users: {}",
+            "{danger} {} entr{} owned by other users: {}",
             thousands(total),
             if total == 1 { "y" } else { "ies" },
             who.join(", ")
@@ -810,20 +926,21 @@ fn render_list(plan: &Plan, s: &Summary, st: &Style, out: &mut impl Write) -> io
         if n.kind == Kind::Dir {
             name.push('/');
         }
+        let name = if n.kind == Kind::Dir {
+            st.blue(&name)
+        } else {
+            path_cell(st, &name)
+        };
         writeln!(
             out,
-            "  {} {:>10} {:>14}  {name}",
+            "  {} {} {}  {name}",
             tag(st, n, true),
             if n.kind == Kind::Dir {
-                String::new()
+                " ".repeat(10)
             } else {
-                human_bytes(n.disk)
+                size_cell(st, n.disk, s.freed, 10)
             },
-            if n.mtime > 0 {
-                age(s.now, n.mtime)
-            } else {
-                String::new()
-            },
+            age_cell(st, s.now, n.mtime, 14),
         )?;
     }
     Ok(())

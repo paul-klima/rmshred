@@ -364,9 +364,9 @@ fn run_with(args: Args) -> Result<u8, String> {
             require_tty()?;
             let q = format!(
                 "\nDelete {} ({} entries, {} on disk{})? [y/N]",
-                preview::target_label(&plan),
+                style.bold(&preview::target_label(&plan)),
                 preview::thousands(s.actionable()),
-                human_bytes(s.freed),
+                style.bold(&human_bytes(s.freed)),
                 if s.shred > 0 {
                     format!(", {} overwritten first", s.shred)
                 } else {

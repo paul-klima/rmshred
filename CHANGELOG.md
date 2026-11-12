@@ -10,6 +10,7 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 - `-v` enriched preview (size tree, largest and newest files, file types, owners); `-vv` lists every entry sorted by path.
 - `--git`: also run `git status` in repos inside the targets (opt-in; refused when elevated).
 - The confirmation prompts name the target and show the size on disk.
+- Colour in the preview carries meaning: sizes emphasised by their share of the total (≥ 25 % bold, < 1 % dim), folders blue, directory parts of paths dimmed, ages < 10 min yellow and > 1 day dim, tree lines and counts dimmed, red ⚠ for unpushed git work and other users' files. `--color=never` / `NO_COLOR` / non-terminal output are unchanged.
 - `--no-config` (read no config file) and `--protect PATH` (repeatable, like `[protect] paths`).
 - Linux: when blocked entries could be removed by root, the blocked prompt offers `[e] elevate`, which re-runs the whole command with sudo (config key `elevate = "sudo" | "doas" | "run0"`). Nothing is deleted first; root re-analyzes and asks again. The user's config is passed explicitly (`--config` / `--no-config`) together with `--protect <home>`, since sudo resets `HOME`. Not offered when already root, with `--yes`/`-f`/`--partial`/`--check`, without a terminal, or without the tool in `PATH`.
 
