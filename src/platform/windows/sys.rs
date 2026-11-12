@@ -175,7 +175,26 @@ pub struct RawEntry {
     pub attrs: u32,
     /// Reparse tag (valid if `attrs` has `FILE_ATTRIBUTE_REPARSE_POINT`).
     pub tag: u32,
+    pub meta: EntryMeta,
+}
+
+/// Size and time facts that come free with the directory listing.
+#[derive(Clone, Copy, Default)]
+pub struct EntryMeta {
     pub size: u64,
+    /// Allocated bytes on disk.
+    pub alloc: u64,
+    /// Last write, seconds since the Unix epoch (0 = unknown).
+    pub mtime: i64,
+}
+
+/// FILETIME (100 ns since 1601) → seconds since the Unix epoch.
+pub fn filetime_to_unix(ft: i64) -> i64 {
+    if ft <= 0 {
+        0
+    } else {
+        ft / 10_000_000 - 11_644_473_600
+    }
 }
 
 pub fn read_dir(h: &Handle) -> std::io::Result<Vec<RawEntry>> {
@@ -215,7 +234,11 @@ pub fn read_dir(h: &Handle) -> std::io::Result<Vec<RawEntry>> {
                     name,
                     attrs: info.FileAttributes,
                     tag: info.EaSize,
-                    size: info.EndOfFile as u64,
+                    meta: EntryMeta {
+                        size: info.EndOfFile as u64,
+                        alloc: info.AllocationSize as u64,
+                        mtime: filetime_to_unix(info.LastWriteTime),
+                    },
                 });
             }
             if info.NextEntryOffset == 0 {

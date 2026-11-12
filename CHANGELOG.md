@@ -4,6 +4,22 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added
+- New pre-delete preview: per target the resolved absolute path and whether it is gone afterwards or stays, files/dirs, space **on disk** (hard links counted once, apparent size when it differs), the newest change, and the contents sorted by size (small targets: every entry). A `stays` line shows what remains and how much space it keeps.
+- Warnings next to the prompt: git repos with no remote, unpushed branches or stashes (read from `.git`, git is not run), files modified in the last 10 minutes, entries owned by other users, hard links whose space is not freed, filesystems where deleting frees nothing (snapshots, overlay) or deletes for everyone (network/FUSE).
+- `-v` enriched preview (size tree, largest and newest files, file types, owners); `-vv` lists every entry sorted by path.
+- `--git`: also run `git status` in repos inside the targets (opt-in; refused when elevated).
+- The confirmation prompts name the target and show the size on disk.
+
+### Changed
+- `-v` no longer lists every entry or every action; that is `-vv` now.
+- "fix → delete" is no longer a separate row (it was part of delete/shred); it is a note below the categories.
+
+### Fixed
+- The headline size counted sparse files at their apparent size and included blocked/skipped entries (a 36 MB tree showed as 10 GiB).
+- Colour codes no longer shift the category columns.
+- `rmshred -v … | head` no longer ends with "Broken pipe".
+
 ## [1.0.0-alpha.2] — Windows backend (untested on Windows)
 
 ### Added

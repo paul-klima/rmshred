@@ -97,6 +97,7 @@ mod tests {
                 class,
                 description: String::new(),
                 note: None,
+                delete_note: None,
             }],
             ..Default::default()
         }

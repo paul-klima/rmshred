@@ -285,7 +285,9 @@ fn overlapping_roots_collapse_to_the_outermost() {
         String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
-    assert!(String::from_utf8_lossy(&o.stdout).contains("Analyzed a — 5 entries"));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(out.matches("Delete ").count(), 1, "one target block: {out}");
+    assert!(out.contains("2 files · 3 dirs"), "{out}");
     assert!(!t.path().join("a").exists());
 }
 
@@ -546,4 +548,121 @@ fn immutable_file_is_blocked() {
         .arg(t.path().join("d/i"))
         .status();
     assert_eq!(code(&o), 3);
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn preview_shows_absolute_path_fate_size_and_contents() {
+    let t = tempfile::tempdir().unwrap();
+    for i in 0..20 {
+        write(&t.path().join(format!("p/big/f{i}")), &"x".repeat(5000));
+    }
+    write(&t.path().join("p/small/a"), "a");
+    let o = run(t.path(), &["--check", "p"]);
+    assert_eq!(code(&o), 0);
+    let out = stdout(&o);
+    let abs = fs::canonicalize(t.path()).unwrap().join("p");
+    assert!(
+        out.contains(&format!("Delete {}/  → gone afterwards", abs.display())),
+        "{out}"
+    );
+    assert!(out.contains("21 files · 3 dirs"), "{out}");
+    assert!(out.contains("on disk"), "{out}");
+    let contents = out.lines().find(|l| l.contains("contents:")).expect(&out);
+    assert!(
+        contents.find("big/").unwrap() < contents.find("small/").unwrap(),
+        "largest first: {contents}"
+    );
+}
+
+#[test]
+fn preview_says_what_stays() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("d/keep.log"), "l");
+    write(&t.path().join("d/x.txt"), "x");
+    let o = run(t.path(), &["--check", "--exclude", "*.log", "d"]);
+    let out = stdout(&o);
+    assert!(out.contains("→ stays: 2 entries remain inside"), "{out}");
+    assert!(
+        out.lines().any(|l| l.trim_start().starts_with("stays")),
+        "{out}"
+    );
+}
+
+#[test]
+fn preview_warns_about_hard_links_outside_the_target() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("outside"), "shared");
+    fs::create_dir(t.path().join("d")).unwrap();
+    fs::hard_link(t.path().join("outside"), t.path().join("d/link")).unwrap();
+    let out = stdout(&run(t.path(), &["--check", "d"]));
+    assert!(
+        out.contains("1 hard-linked file also exists outside the target"),
+        "{out}"
+    );
+    // Both names inside the target: the space is freed, no warning.
+    fs::hard_link(t.path().join("outside"), t.path().join("d/link2")).unwrap();
+    fs::remove_file(t.path().join("outside")).unwrap();
+    let out = stdout(&run(t.path(), &["--check", "d"]));
+    assert!(!out.contains("hard-linked"), "{out}");
+}
+
+#[test]
+fn preview_warns_about_recent_changes_and_unpushed_git_work() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("d/repo/.git/config"), "[core]\n");
+    write(&t.path().join("d/repo/.git/refs/heads/main"), "aa\n");
+    write(&t.path().join("d/repo/file"), "x");
+    let out = stdout(&run(t.path(), &["--check", "d"]));
+    assert!(
+        out.contains("git repo d/repo: no remote: its commits exist only here"),
+        "{out}"
+    );
+    assert!(out.contains("modified in the last 10 min"), "{out}");
+}
+
+#[test]
+fn verbosity_levels() {
+    let t = tempfile::tempdir().unwrap();
+    for i in 0..30 {
+        write(&t.path().join(format!("d/s{}/f{i}.txt", i % 3)), "x");
+    }
+    let v = stdout(&run(t.path(), &["--check", "-v", "d"]));
+    assert!(
+        v.contains("largest files") && v.contains("file types"),
+        "{v}"
+    );
+    assert!(v.contains("├─ ") || v.contains("└─ "), "tree: {v}");
+    let vv = stdout(&run(t.path(), &["--check", "-vv", "d"]));
+    let listed: Vec<&str> = vv
+        .lines()
+        .filter(|l| l.trim_start().starts_with("delete"))
+        .collect();
+    assert_eq!(listed.len(), 34, "every entry once: {vv}");
+    let paths: Vec<&str> = listed
+        .iter()
+        .map(|l| l.rsplit("  ").next().unwrap())
+        .collect();
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(paths, sorted, "sorted by path");
+}
+
+#[test]
+fn small_targets_are_listed_entry_by_entry() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("d/a"), "a");
+    write(&t.path().join("d/.env"), "SECRET=1");
+    let out = stdout(&run(t.path(), &["--check", "d"]));
+    let row = |name: &str| {
+        out.lines()
+            .find(|l| l.trim_start().starts_with(name))
+            .unwrap_or_else(|| panic!("{name}: {out}"))
+            .to_string()
+    };
+    assert!(row(".env").ends_with("shred"), "{out}");
+    assert!(row("a ").ends_with("delete"), "{out}");
 }

@@ -22,24 +22,45 @@ rmshred --exclude '*.log' dir/  # keep matching entries (and their parent direct
 rmshred --plan-out plan.json --check dir/   # machine-readable plan
 ```
 
-Example analysis:
+Example preview (default):
 
 ```text
-Analyzed repo — 13 entries, 31 B
+Delete /home/ann/src/shop/  → gone afterwards
+  48,912 files · 6,120 dirs · 412.0 MiB on disk
+  newest change: 3 days ago  src/cart.ts
+  contents: node_modules/ 388.1 MiB · .git/ 14.2 MiB · dist/ 7.0 MiB
+            src/ 2.4 MiB · public/ 512.0 KiB · .env 4.0 KiB · … 9 more (40.0 KiB)
 
-  delete                 10
-  shred                   2   .env, content: GitHub token (23 B)
-  fix → delete            2   chmod u+rwx on unreadable directory ×1, chmod u+wx on directory ×1
-  opaque                  1   unreadable dirs, made readable first; contents unknown: repo/noread
+  shred            2   .env, content: GitHub token (1.2 KiB, overwritten before deleting)
+  permissions fixed first on 2 entries: chmod u+wx on directory ×2
 
+  ⚠ git repo shop: 1 branch not pushed or behind (feature/checkout); has stashed changes
+  ⚠ 1 hard-linked file also exists outside the target: 4.0 KiB is not freed
   ⚠ overwriting 2 file(s) on ext4 on SSD (nvme0n1) is best-effort: SSD: wear levelling may keep old copies; …
+
+Delete /home/ann/src/shop (48,912 entries, 412.0 MiB on disk, 2 overwritten first)? [y/N]
 ```
+
+What the preview tells you:
+
+- **Is it the right folder?** The resolved absolute path (a symlink target says that only the link is removed), the contents sorted by size, and the newest change. Targets with at most 12 entries are listed entry by entry.
+- **How much is freed?** Space **on disk** (allocated blocks, like `du`); the apparent size is added when it differs noticeably (sparse or compressed files). Hard-linked files count once, and only if every name is inside the targets.
+- **What stays?** Whether each target is gone afterwards or stays (and why), plus a `stays` line with the space that remains occupied. Excluded and other-filesystem subtrees are not scanned; their size is unknown.
+- **Warnings** sit right above the prompt: git repos with work that may exist nowhere else (no remote, unpushed branches, stashes — found by reading `.git`, without running git), files modified in the last 10 minutes, entries owned by other users, hard links whose space is not freed, filesystems where deleting does not free space (snapshots, overlay lower layers) or deletes for everyone (NFS/SMB/FUSE).
+
+More detail:
+
+| Flag | Shows |
+|---|---|
+| `-v` | the preview enriched: a size tree (depth ≤ 4, small subtrees collapsed), the largest and newest files, file types, owners. During deletion: the progress bar, as without `-v` |
+| `-vv` | every entry sorted by path (what happens to it, size on disk, age), then the preview. During deletion: one line per action |
+| `--git` | also runs `git status` in the repos found, to report uncommitted and untracked files. This runs git inside the target, which can execute code configured in a repo (filters); use it only for repos you trust. Refused when running as root/Administrator |
 
 | Category | Meaning |
 |---|---|
 | `delete` | removed as-is |
 | `shred` | secret: overwritten (3 random + 1 zero pass, rounded to the block size, only allocated ranges), truncated, renamed, deleted |
-| `fix → delete` | needs a permission change first — only on entries you own, only inside the target, only after confirmation (`--no-fix` to forbid) |
+| permissions fixed first | (a note, not a category: these entries are part of `delete`/`shred`) needs a permission change first — only on entries you own, only inside the target, only after confirmation (`--no-fix` to forbid) |
 | `opaque` | an unreadable directory of yours: made readable, then its contents are handled by the same rules |
 | `blocked` | cannot be removed with your rights; listed with reason and remedy. With blocked entries rmshred asks whether to delete the rest; `--partial` says yes non-interactively |
 | `skip` / `kept` | excluded, other filesystem (use `--cross-fs`), or a directory that stays because something inside stays |

@@ -121,6 +121,9 @@ impl Scanner<'_> {
         } else {
             0
         };
+        n.disk = stx.stx_blocks * 512;
+        n.mtime = stx.stx_mtime.tv_sec;
+        n.foreign = (stx.stx_uid != self.euid).then_some(stx.stx_uid);
         n.nlink = stx.stx_nlink;
         n.storage = parent.storage;
         let rel_str = rel.to_string_lossy().into_owned();

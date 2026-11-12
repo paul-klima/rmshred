@@ -18,6 +18,11 @@ pub fn is_elevated() -> bool {
     sys::is_elevated()
 }
 
+/// Owners are not collected on Windows; kept for a uniform interface.
+pub fn user_name(uid: u32) -> String {
+    uid.to_string()
+}
+
 /// PowerShell turns `'.\Dir Name\'` into `".\Dir Name\"` for native programs,
 /// and the C runtime reads `\"` as a literal quote — the path then contains
 /// a `"` (illegal in Windows names) and swallows following arguments.
