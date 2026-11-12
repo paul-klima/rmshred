@@ -10,12 +10,13 @@ use clap::Parser;
 
 use crate::model::Plan;
 use crate::options::{self, Ctx, Excludes, Options, ShredAll};
+use crate::preview::{self, Level};
 use crate::protect::Protector;
 use crate::report::{self, Sink};
 use crate::secrets::SecretMatcher;
 use crate::summary::{self, Summary};
 use crate::ui::{self, human_bytes, Style};
-use crate::{config, platform, policy};
+use crate::{config, elevate, platform, policy};
 
 /// Exit codes (also documented in the README).
 pub mod exit {
@@ -40,6 +41,11 @@ pub mod exit {
         rmshred first analyzes everything below the given paths and shows what will happen — \
         including entries that cannot be removed with your current rights and why. Nothing is \
         changed before you confirm. Directories are always removed recursively.\n\n\
+        The preview shows per target the full path, whether it is gone afterwards, the size on \
+        disk, the newest change and the contents by size, followed by warnings (unpushed git \
+        work, recent changes, other users' files, space that is not freed). -v adds a size \
+        tree, -vv lists every entry. On Linux, entries only root can remove can be handled by \
+        re-running elevated ([e] at the prompt).\n\n\
         Detected secret files (keys, .env, credentials, …) are overwritten (3 random passes + \
         1 zero pass, like `shred -n 3 -z -u`) before they are deleted. How effective that is \
         depends on the storage (HDD: effective; SSD: best-effort; copy-on-write: ineffective) \
@@ -114,14 +120,22 @@ pub struct Args {
     #[arg(short = 'j', long, value_name = "N")]
     pub jobs: Option<usize>,
 
-    /// List every entry in the analysis and every action during execution
-    #[arg(short, long)]
-    pub verbose: bool,
+    /// More detail: -v enriched preview (size tree, largest/newest files,
+    /// file types); -vv every entry, and every action during execution
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Also run `git status` in git repos inside the targets to find
+    /// uncommitted changes. Runs git there: only for repos you trust.
+    /// Refused when running as root / Administrator
+    #[arg(long)]
+    pub git: bool,
 
     /// Only print errors (still asks unless --yes)
     #[arg(short, long, conflicts_with = "verbose")]
     pub quiet: bool,
 
+    /// Colour output: auto (only on a terminal and without NO_COLOR), always, never
     #[arg(long, value_name = "WHEN", default_value = "auto", value_parser = ["auto", "always", "never"])]
     pub color: String,
 
@@ -136,15 +150,30 @@ pub struct Args {
     /// Config file (default: ~/.config/rmshred/config.toml or %APPDATA%\rmshred\config.toml)
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
+
+    /// Don't read any config file (not even the default one)
+    #[arg(long, conflicts_with = "config")]
+    pub no_config: bool,
+
+    /// Additional protected path, like `[protect] paths` in the config (repeatable)
+    #[arg(long = "protect", value_name = "PATH")]
+    pub protect: Vec<PathBuf>,
 }
 
 /// 0 = analysing / prompting (Ctrl-C exits at once, nothing changed),
-/// 1 = executing (first Ctrl-C finishes the current entry).
+/// 1 = executing (first Ctrl-C finishes the current entry),
+/// 2 = waiting for the elevated child (ignored: the child gets the signal
+/// too and handles it; exiting here would leave it running unattended).
 static PHASE: AtomicU8 = AtomicU8::new(0);
+const PHASE_ELEVATED_CHILD: u8 = 2;
 
 fn install_signal_handler(flag: Arc<AtomicBool>) {
     let _ = ctrlc::set_handler(move || {
-        if PHASE.load(Ordering::SeqCst) == 0 {
+        let phase = PHASE.load(Ordering::SeqCst);
+        if phase == PHASE_ELEVATED_CHILD {
+            return;
+        }
+        if phase == 0 {
             eprintln!("\nInterrupted — nothing was changed.");
             std::process::exit(exit::INTERRUPTED as i32);
         }
@@ -204,7 +233,18 @@ fn build_ctx(
 }
 
 fn run_with(args: Args) -> Result<u8, String> {
-    let cfg = config::load(args.config.as_deref(), options::default_config_path())?;
+    if args.git && platform::is_elevated() {
+        return Err(
+            "--git runs git inside the targets, which can execute code configured in a repo; \
+             refusing while elevated"
+                .into(),
+        );
+    }
+    let cfg = if args.no_config {
+        config::Config::default()
+    } else {
+        config::load(args.config.as_deref(), options::default_config_path())?
+    };
     let interrupted = Arc::new(AtomicBool::new(false));
     let ctx = build_ctx(&args, &cfg, interrupted.clone())?;
     install_signal_handler(interrupted);
@@ -216,7 +256,13 @@ fn run_with(args: Args) -> Result<u8, String> {
         pool = pool.num_threads(j.max(1));
     }
     let pool = pool.build().map_err(|e| e.to_string())?;
-    let protector = Protector::new(options::home_dir(), &cfg.protect.paths);
+    let mut protected = cfg.protect.paths.clone();
+    protected.extend(
+        args.protect
+            .iter()
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())),
+    );
+    let protector = Protector::new(options::home_dir(), &protected);
     let style = Style::new(&args.color, std::io::stdout().is_terminal());
     let assume_yes = args.yes || args.force;
 
@@ -254,6 +300,18 @@ fn run_with(args: Args) -> Result<u8, String> {
             });
         }
         if s.actionable() == 0 {
+            // Everything is blocked: if root could remove some of it, offer
+            // to re-run elevated (only ever interactively).
+            if s.blocked_count() > 0 && !args.partial {
+                let stats = elevate::blocked_stats(&plan);
+                if let Some(tool) = elevation_offer(&args, &cfg, assume_yes, &stats) {
+                    match ui::ask(&elevate::prompt(&stats, false, Some(tool.0))) {
+                        Some('e') => return run_elevated(&args, tool),
+                        Some('r') => continue,
+                        _ => return Ok(exit::INCOMPLETE),
+                    }
+                }
+            }
             if !args.quiet {
                 println!("\nNothing to delete.");
             }
@@ -298,21 +356,26 @@ fn run_with(args: Args) -> Result<u8, String> {
                 return Ok(exit::INCOMPLETE);
             }
             require_tty()?;
-            match ui::ask(&format!(
-                "\nPlan incomplete: {blocked} entr{} blocked. Delete everything else to free space? [y/N/r=re-check]",
-                if blocked == 1 { "y" } else { "ies" }
-            )) {
-                Some('y') => {}
-                Some('r') => continue,
+            let mut stats = elevate::blocked_stats(&plan);
+            // Hard links counted once, as in the preview.
+            stats.rest_bytes = s.freed;
+            let offer = elevation_offer(&args, &cfg, assume_yes, &stats);
+            let answer = ui::ask(&elevate::prompt(&stats, true, offer.as_ref().map(|t| t.0)));
+            match (answer, offer) {
+                (Some('y'), _) => {}
+                (Some('e'), Some(tool)) => return run_elevated(&args, tool),
+                (Some('r'), _) => continue,
                 _ => return Ok(exit::ABORTED),
             }
         } else if !assume_yes {
             require_tty()?;
             let q = format!(
-                "\nDelete {} entries{}? [y/N]",
-                s.actionable(),
+                "\nDelete {} ({} entries, {} on disk{})? [y/N]",
+                style.bold(&preview::target_label(&plan)),
+                preview::thousands(s.actionable()),
+                style.bold(&human_bytes(s.freed)),
                 if s.shred > 0 {
-                    format!(" ({} overwritten first)", s.shred)
+                    format!(", {} overwritten first", s.shred)
                 } else {
                     String::new()
                 }
@@ -322,6 +385,63 @@ fn run_with(args: Args) -> Result<u8, String> {
             }
         }
         return pool.install(|| execute(&args, &plan, &ctx, &s, &style, missing_fatal));
+    }
+}
+
+/// The elevation tool and its resolved path, if `[e] elevate` should be
+/// offered (see `elevate::should_offer`). Linux only.
+fn elevation_offer(
+    args: &Args,
+    cfg: &config::Config,
+    assume_yes: bool,
+    stats: &elevate::BlockedStats,
+) -> Option<(elevate::Tool, PathBuf)> {
+    let supported = cfg!(target_os = "linux");
+    let tool_path = if supported {
+        elevate::find_in_path(cfg.elevate.program(), std::env::var_os("PATH").as_deref())
+    } else {
+        None
+    };
+    let c = elevate::OfferCtx {
+        elevated: platform::is_elevated(),
+        assume_yes,
+        stdin_tty: ui::stdin_is_tty(),
+        check: args.check,
+        supported,
+        tool_found: tool_path.is_some(),
+    };
+    if elevate::should_offer(c, stats) {
+        tool_path.map(|p| (cfg.elevate, p))
+    } else {
+        None
+    }
+}
+
+/// Re-run the whole command (same arguments, same directory) as root and
+/// return the child's exit code. Nothing has been changed at this point; the
+/// child analyzes from scratch and asks for confirmation itself.
+fn run_elevated(args: &Args, (tool, tool_path): (elevate::Tool, PathBuf)) -> Result<u8, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate rmshred itself: {e}"))?;
+    let default = options::default_config_path().map(|p| std::path::absolute(&p).unwrap_or(p));
+    let config = elevate::child_config(args.config.is_some(), args.no_config, default, |p| {
+        p.exists()
+    });
+    let home = options::home_dir();
+    let user_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let cmd = elevate::child_command(&tool_path, &exe, &config, home.as_deref(), &user_args);
+    eprintln!(
+        "\nNothing was changed. Re-running as root with {}:\n  {}\n",
+        tool.program(),
+        elevate::display(&cmd)
+    );
+    PHASE.store(PHASE_ELEVATED_CHILD, Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+        elevate::run(&cmd)
+    }
+    #[cfg(not(unix))]
+    {
+        Err("elevation is not supported on this platform".into())
     }
 }
 
@@ -378,21 +498,20 @@ fn show(args: &Args, plan: &Plan, s: &Summary, style: &Style) -> Result<(), Stri
         }
         return Ok(());
     }
+    let repos = crate::vcs::check(plan, args.git);
+    let view = preview::View {
+        plan,
+        summary: s,
+        repos: &repos,
+        level: Level::from_count(args.verbose),
+        style,
+    };
     let mut out = std::io::stdout().lock();
-    if args.verbose {
-        summary::render_entries(plan, style, &mut out).map_err(|e| e.to_string())?;
-        writeln!(out).map_err(|e| e.to_string())?;
+    match preview::render(&view, &mut out).and_then(|()| out.flush()) {
+        // `rmshred -vv … | head`: the reader is gone, that's fine.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => r.map_err(|e| e.to_string()),
     }
-    summary::render(plan, s, style, &mut out).map_err(|e| e.to_string())?;
-    if !platform::is_elevated() && s.blocked.keys().any(|k| k.starts_with("access denied")) {
-        writeln!(
-            out,
-            "  {} some entries need elevated rights",
-            style.yellow("⚠")
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    out.flush().map_err(|e| e.to_string())
 }
 
 fn execute(
@@ -409,8 +528,9 @@ fn execute(
         }
         None => None,
     };
-    let progress = !args.quiet && !args.verbose && std::io::stderr().is_terminal();
-    let sink = Sink::new(s.entries as u64, progress, args.verbose, log);
+    let per_action = args.verbose >= 2;
+    let progress = !args.quiet && !per_action && std::io::stderr().is_terminal();
+    let sink = Sink::new(s.entries as u64, progress, per_action, log);
     PHASE.store(1, Ordering::SeqCst);
     platform::execute(plan, ctx, &sink);
     sink.finish();

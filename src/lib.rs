@@ -7,14 +7,17 @@
 
 pub mod cli;
 pub mod config;
+pub mod elevate;
 pub mod model;
 pub mod options;
 pub mod overwrite;
 pub mod platform;
 pub mod policy;
+pub mod preview;
 pub mod protect;
 pub mod report;
 pub mod secrets;
 pub mod storage;
 pub mod summary;
 pub mod ui;
+pub mod vcs;

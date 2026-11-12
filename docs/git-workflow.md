@@ -4,18 +4,18 @@
 
 | Branch | Purpose | Rules |
 |---|---|---|
-| `master` | Released states only | Every commit is a `--no-ff` merge from `develop` (or a `hotfix/*`) and carries a release tag. No direct commits. |
+| `main` | Released states only | Every commit is a `--no-ff` merge from `develop` (or a `hotfix/*`) and carries a release tag. No direct commits. |
 | `develop` | Integration | Must always build, pass `make check` on Linux, and cross-compile for Windows (`x86_64-pc-windows-gnu`). No direct commits except version bumps and merges. |
 | `feat/<milestone>-<topic>` | New work, e.g. `feat/m1-core`, `feat/m2-windows` | Branch from `develop`; merge back with `--no-ff` once `make check` is green; delete after merge. |
 | `fix/<topic>` | Bug fixes on `develop` | Same rules as `feat/*`. |
 | `docs/<topic>` | Docs-only changes | Same rules as `feat/*`. |
-| `hotfix/<version>` | Urgent fix for a release | Branch from `master`; merge into `master` (tag) **and** `develop`. |
+| `hotfix/<version>` | Urgent fix for a release | Branch from `main`; merge into `main` (tag) **and** `develop`. |
 
 ## Versioning
 
 - [SemVer](https://semver.org/).
 - `Cargo.toml` on `develop` always carries the **next** version to be released (e.g. `1.0.0-alpha.1`). It is bumped right after each release.
-- Pre-release ladder for 1.0.0:
+- Pre-release ladder (used up to 1.0.0; 1.0.0 itself was released without the beta/rc gates — the Windows backend was never executed, see the CHANGELOG):
 
 | Tag | Gate |
 |---|---|
@@ -27,7 +27,7 @@
 ## Release procedure
 
 1. On `develop`: `make check` green, `CHANGELOG.md` section for the version filled in, and the version in `Cargo.toml` matches.
-2. `git checkout master && git merge --no-ff develop -m "Release vX.Y.Z"`
+2. `git checkout main && git merge --no-ff develop -m "Release vX.Y.Z"`
 3. `git tag -a vX.Y.Z -m "rmshred X.Y.Z"` (annotated; the message lists the highlights).
 4. `git checkout develop`, bump `Cargo.toml` to the next version, commit `chore: bump version to …`.
 

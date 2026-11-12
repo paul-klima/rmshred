@@ -4,6 +4,31 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-11-12
+
+Released without the beta/rc gates of `docs/git-workflow.md`: the Windows backend has only been cross-compiled, never executed on Windows, and `[e] elevate` has only been tested with a stand-in for sudo. Treat Windows as untested.
+
+### Added
+- New pre-delete preview: per target the resolved absolute path and whether it is gone afterwards or stays, files/dirs, space **on disk** (hard links counted once, apparent size when it differs), the newest change, and the contents sorted by size (small targets: every entry). A `stays` line shows what remains and how much space it keeps.
+- Warnings next to the prompt: git repos with no remote, unpushed branches or stashes (read from `.git`, git is not run), files modified in the last 10 minutes, entries owned by other users, hard links whose space is not freed, filesystems where deleting frees nothing (snapshots, overlay) or deletes for everyone (network/FUSE).
+- `-v` enriched preview (size tree, largest and newest files, file types, owners); `-vv` lists every entry sorted by path.
+- `--git`: also run `git status` in repos inside the targets (opt-in; refused when elevated).
+- The confirmation prompts name the target and show the size on disk.
+- Colour in the preview carries meaning: sizes emphasised by their share of the total (≥ 25 % bold, < 1 % dim), folders blue, directory parts of paths dimmed, ages < 10 min yellow and > 1 day dim, tree lines and counts dimmed, red ⚠ for unpushed git work and other users' files. `--color=never` / `NO_COLOR` / non-terminal output are unchanged.
+- `--no-config` (read no config file) and `--protect PATH` (repeatable, like `[protect] paths`).
+- Linux: when blocked entries could be removed by root, the blocked prompt offers `[e] elevate`, which re-runs the whole command with sudo (config key `elevate = "sudo" | "doas" | "run0"`). Nothing is deleted first; root re-analyzes and asks again. The user's config is passed explicitly (`--config` / `--no-config`) together with `--protect <home>`, since sudo resets `HOME`. Not offered when already root, with `--yes`/`-f`/`--partial`/`--check`, without a terminal, or without the tool in `PATH`.
+
+### Changed
+- The blocked prompt shows sizes and a per-reason breakdown (`4 entries (312 MiB on disk) blocked — 3 need root, 1 immutable`) with one choice per line. When nothing can be deleted but root could help, it is shown without `[y]` (previously: no prompt, exit 3; cancelling still exits 3).
+- `-v` no longer lists every entry or every action; that is `-vv` now.
+- "fix → delete" is no longer a separate row (it was part of delete/shred); it is a note below the categories.
+- `--help` describes the preview levels and `[e]`, `--color` and the `--git` root restriction.
+
+### Fixed
+- The headline size counted sparse files at their apparent size and included blocked/skipped entries (a 36 MB tree showed as 10 GiB).
+- Colour codes no longer shift the category columns.
+- `rmshred -v … | head` no longer ends with "Broken pipe".
+
 ## [1.0.0-alpha.2] — Windows backend (untested on Windows)
 
 ### Added

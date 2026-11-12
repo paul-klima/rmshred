@@ -44,7 +44,7 @@ Most ways a plain `rm -rf` fails on a large tree are knowable up front: a parent
 ### 2.1 CLI
 
 ```text
-rmshred  <PATH>...                 analyze → summary → confirm → execute
+rmshred  <PATH>...                 analyze → preview → confirm → execute
 rmshred  --check <PATH>...         analyze only (alias --dry-run); exit 0 = plan complete, 3 = blocked entries
 rmshred  <PATH>... --yes / -y      skip the prompt (required when stdin is not a TTY)
 
@@ -59,6 +59,9 @@ Permissions
                                    ownership only as the last resort, always listed as a warning.
                                    Not elevated → entries are 'blocked: run elevated'
   --no-take-ownership (Windows)    never use privileges, never touch owners/ACLs
+  (prompt, Linux, not root)        blocked entries root could remove → the blocked prompt offers
+                                   [e]: re-run the whole command via sudo (config `elevate`:
+                                   sudo | doas | run0); see §2.2
   --partial                        proceed even if some entries are blocked (default: ask)
 
 Secrets
@@ -78,28 +81,60 @@ Scope & safety
   -j <N>                           parallelism (default: auto)
 
 Output
-  -v / -q, --color, --log <FILE>   (log mode 0600, full relative paths, records skips)
+  -v                               enriched preview: size tree, largest/newest files, file types
+  -vv                              every entry (sorted), and every action during execution
+  --git                            also run `git status` in repos inside the targets (opt-in:
+                                   runs code a repo may configure; refused when elevated)
+  --color <auto|always|never>      colour by meaning (auto: terminal and no NO_COLOR)
+  -q, --log <FILE>                 (log mode 0600, full relative paths, records skips)
   --plan-out <FILE.json>           write the analysed plan (for review / audit)
   --config <FILE>                  alternative config file
+  --no-config                      read no config file at all
+  --protect <PATH>                 additional protected path (like `[protect] paths`)
 ```
 
 ### 2.2 Analysis output (example)
 
 ```text
-Analyzing D:\work\old-project … 48 213 entries, 1.9 GiB  (NTFS, SSD)
+Delete D:\work\old-project\  → gone afterwards
+  41,902 files · 6,311 dirs · 1.9 GiB on disk
+  newest change: 8 months ago  src\main.cpp
+  contents: build\ 1.4 GiB · .vs\ 310.0 MiB · src\ 120.0 MiB · .git\ 64.0 MiB
+            third_party\ 12.0 MiB · … 7 more (1.2 MiB)
 
-  delete          47 902   files + dirs
-  shred                9   secrets  (.env ×3, id_ed25519, *.pem ×5) – best-effort: SSD
-  fix → delete       287   read-only attribute (.git\objects)           → handled automatically
-  take ownership       1   tools\vendor\setup.exe   owner: BUILTIN\Administrators  ⚠ owner/ACL will be changed
-  blocked              2
-    └─ locked      2   .vs\…\*.vsidx            held by devenv.exe (PID 4711)  → close Visual Studio
-  skip                12   junction → C:\shared (link removed, target untouched)
+  shred            9   .env ×3, id_ed25519, *.pem ×5 (14.0 KiB, overwritten before deleting)
+  blocked          2
+    └─ locked by devenv.exe (PID 4711): 2  .vs\…\a.vsidx, .vs\…\b.vsidx
+         → close the listed program(s), then re-check
+  stays            5   312.0 KiB on disk: blocked, skipped and the folders containing them
+  permissions fixed first on 287 entries: clear read-only attribute ×287
 
-Plan incomplete: 2 entries blocked. Delete everything else to free space? [y/N]
+  ⚠ git repo old-project: no remote: its commits exist only here
+  ⚠ overwriting 9 file(s) on NTFS on SSD is best-effort: SSD: wear levelling may keep old copies; …
+
+Plan incomplete: 2 entries (8.0 KiB on disk) blocked — 2 locked.
+  [y] delete the rest (1.9 GiB on disk)
+  [r] re-check
+  [N] cancel
 ```
 
-- Lines are aggregated by reason and directory, and every `blocked` group carries an actionable remedy. `-v` lists every entry.
+The preview answers three questions before anything is changed (design principle "analyze first", §1.5):
+
+1. **Right target?** Resolved absolute path; contents by size (≤ 12 entries: every entry); newest change of a file (directory times and `.git` internals are ignored); git repos with work that may exist nowhere else; entries owned by other users.
+2. **How much is freed?** Allocated bytes ("on disk"), hard links counted once and only when every name is removed; apparent size only when it differs by > 20 %. Filesystems where deletion frees nothing (CoW snapshots, overlay lower layers) or propagates (network/FUSE) are named (`StorageInfo::delete_note`).
+3. **What stays?** Per target "gone afterwards" / "stays (reason)"; a `stays` line with the remaining space; skipped subtrees are marked "not scanned, size unknown".
+
+Warnings are printed last, next to the prompt. The data is free: `statx` already runs per entry (now also `BLOCKS | MTIME`); on Windows `AllocationSize` and `LastWriteTime` come with the directory listing. Owners and hard-link counts are not collected on Windows (a handle per file).
+
+**Git check.** By default rmshred only *reads* `.git/config`, loose refs and `packed-refs` (≤ 20 repos): no remote, branches whose upstream ref differs or is missing, `refs/stash`. It never runs git by default, because git can execute code configured inside a repository (`core.fsmonitor`, clean filters) — and the trees people delete are often downloaded ones. `--git` adds `git status` (fsmonitor disabled, optional locks off, 3 s timeout per repo) and is refused when elevated.
+
+**Colour** carries meaning only, so the eye lands on what is deleted, how big it is and what is risky: target line and total size bold; sizes by share of the total (≥ 25 % bold, < 1 % dim); folders blue, links cyan; the directory part of paths dim; ages < 10 min yellow, > 1 day dim; tree lines and counts dim; red ⚠ for work or data that may exist nowhere else (unpushed git work, other users' files), yellow ⚠ for the rest. Cells are padded before they are painted, and wrapping measures the visible width, so escape codes never shift columns. No colour unless stdout is a terminal (or `--color=always`); `NO_COLOR` is honoured.
+
+**Levels.** Default as above. `-v` replaces the contents line with a size tree (children ≥ 2 % of the target, expanded when ≥ 10 %, depth ≤ 4, ≤ 50 lines) and adds largest/newest files, file types and owners. `-vv` prints every entry sorted by path first (closing the pipe, e.g. `| head`, is not an error).
+
+
+- Lines are aggregated by reason and directory, and every `blocked` group carries an actionable remedy.
+- **Elevation (Linux).** If at least one blocked entry would be removable by root (`Blocked::elevation_would_help`: parent not writable, sticky dir, unlistable dir, unwritable secret — not immutable, read-only fs, mount point, locked, parent of a target, error), the prompt adds `[e] elevate: re-run with sudo (root can remove X of Y)`. Choosing it changes nothing: the parent runs `sudo <current_exe> --config <resolved config> | --no-config --protect <home> <original args>` in the same directory, waits (ignoring SIGINT/SIGTERM/SIGHUP, which the child handles) and exits with the child's code. Root re-analyzes from scratch and asks again; `--yes` is never added and the old plan is never passed on. The config path is resolved before elevating because sudo resets `HOME`; without a config file the child gets `--no-config`, so root's own config is not used. Not offered when already root, with `--yes`/`-f`/`--partial`/`--check`, without a TTY, or if the tool is not in `PATH`. When nothing at all can be deleted, the prompt is shown without `[y]`. Windows keeps the "run elevated" remedy and has no `[e]`.
 
 ### 2.3 Execution output
 
@@ -112,6 +147,7 @@ Plan incomplete: 2 entries blocked. Delete everything else to free space? [y/N]
   - 3 = plan incomplete (`--check` found blocked entries, or blocked entries without `--partial`)
   - 4 = declined at the prompt
   - 130 = interrupted (lists what remains)
+  - after `[e] elevate`: the elevated child's code (or the elevation tool's own, e.g. sudo's 1 on failed authentication)
 
 ---
 
@@ -128,6 +164,10 @@ struct Node {
     name: OsString,                // never lossy-converted
     kind: Kind,                    // File | Dir | Link | Special (FIFO/dev/sock)
     id: ObjectId,                  // Unix: (st_dev, st_ino); Windows: (volume serial, 128-bit file id)
+    size: u64, disk: u64,          // apparent size (files) / allocated bytes on disk
+    mtime: i64,                    // last modification (preview: newest change, recent files)
+    nlink: u32,                    // hard links: freed space and secrets with other names
+    foreign: Option<u32>,          // owner uid if not the running user (Linux)
     action: Action,                // Delete | Shred | Skip(reason)
     status: Status,                // Ready | Blocked(reason + remedy) | Opaque
     fixes: Fixes,                  // permission changes needed first (chmod, read-only, elevation, ownership)
@@ -265,7 +305,11 @@ src/
   storage.rs         storage classes                                                    ← shared
   protect.rs         protected targets                                                  ← shared
   overwrite.rs       pass engine over a `Target` (ranges, write, sync)                  ← shared
-  summary.rs, report.rs, ui.rs   aggregation, JSON plan, result counters, log, prompts  ← shared
+  summary.rs         aggregation (sizes on disk, what goes / stays), JSON plan        ← shared
+  preview.rs         the pre-delete preview: default, -v tree, -vv list, colour        ← shared
+  vcs.rs             git repos inside the targets (read-only check; `--git` status)    ← shared
+  elevate.rs         [e]: when to offer it, child command line, run via sudo (Linux)
+  report.rs, ui.rs   result counters, log, prompts, colours                            ← shared
   platform/
     linux/           rustix: statx/openat/unlinkat/renameat2, getdents, sysfs storage
     windows/         windows-sys: NtCreateFile, probe-open, POSIX delete, Restart Manager,
@@ -313,6 +357,7 @@ src/
 | **M2** | Windows backend | handle-relative scan, probe-open, Restart Manager lock holders, POSIX delete with read-only ignore, reparse-tag handling, privileges / take-ownership | the Windows suite is green on a Windows runner; manual test on a managed machine |
 | **M3** | Disk wipe runbook | `scripts/wipe-disk.sh` (§9) | plan output verified; erase methods exercised on real hardware |
 | **M4** | Polish | `-j` HDD default, benchmarks in CI, docs match `--help` and behaviour | — |
+| — | Preview & elevation (released in 1.0.0) | preview (default / `-v` / `-vv`), size on disk, git check, colour; `[e]` re-run via sudo | done on Linux; `[e]` still to be run with a real sudo |
 
 ---
 
@@ -330,6 +375,9 @@ src/
 | 8 | Flag for overwriting every file | **`--shred-all`**: it applies exactly the shred procedure of §3.4, so the name matches the tool and the plan status `shred`. |
 | 9 | Behaviour on storage where overwriting doesn't help | Secrets are always overwritten, with a warning; `--shred-all` is downgraded (best-effort → ask, ineffective → plain delete), with `--shred-all=always` to force (see §3.4). |
 | 10 | Hard-linked secrets | **Deleted without overwriting** and listed in the summary: the shared content may be reachable outside the target. |
+| 11 | Entries only root can remove (Linux) | **Offer `[e]`** at the blocked prompt: re-run the whole command via sudo (or `doas` / `run0`); nothing is deleted first, root re-analyzes and asks again. Config and home protection are passed explicitly (`--config`/`--no-config`, `--protect`). See §2.2. |
+| 12 | Git work inside a target | **Read `.git` only by default** (no remote, unpushed branches, stashes); never run git unless `--git`, because git can execute code configured inside a repository. `--git` is refused when elevated. See §2.2. |
+| 13 | Which size the preview shows | **Allocated size on disk** (like `du`), hard links counted once and only when every name is removed; the apparent size only when it differs by > 20 %. Labelled "on disk", never "frees". |
 
 ---
 
