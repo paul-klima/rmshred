@@ -2,7 +2,7 @@
 
 **Robust `rm -rf` for Linux and Windows.** rmshred analyzes everything below the given paths first and tells you what will happen — including what *cannot* be removed with your current rights, why, and what to do about it. Nothing changes before you confirm. Detected secret files are overwritten before they are deleted, with an honest statement of how effective that is on your storage.
 
-> Status: **1.0.0-alpha** — Linux backend complete and tested. Windows backend complete but **not yet executed on Windows** (cross-compiled and reviewed only); use with care and run `--check` first.
+> Status: **1.0.0** — Linux backend complete and tested. Windows backend complete but **not yet executed on Windows** (cross-compiled and reviewed only); use with care and run `--check` first. `[e] elevate` has not yet been run with a real sudo.
 
 ## Why
 
@@ -13,7 +13,8 @@
 ## Usage
 
 ```bash
-rmshred build/                  # analyze → summary → confirm → delete
+rmshred build/                  # analyze → preview → confirm → delete
+rmshred -v build/               # preview with size tree, largest/newest files, file types
 rmshred --check project/        # analyze only; exit 3 if something is blocked
 rmshred -y old-checkout/        # no prompt (required without a terminal)
 rmshred -rf tmp/                # rm muscle memory: -r is accepted (recursion is always on), -f = --yes + ignore missing
@@ -47,6 +48,8 @@ What the preview tells you:
 - **How much is freed?** Space **on disk** (allocated blocks, like `du`); the apparent size is added when it differs noticeably (sparse or compressed files). Hard-linked files count once, and only if every name is inside the targets.
 - **What stays?** Whether each target is gone afterwards or stays (and why), plus a `stays` line with the space that remains occupied. Excluded and other-filesystem subtrees are not scanned; their size is unknown.
 - **Warnings** sit right above the prompt: git repos with work that may exist nowhere else (no remote, unpushed branches, stashes — found by reading `.git`, without running git), files modified in the last 10 minutes, entries owned by other users, hard links whose space is not freed, filesystems where deleting does not free space (snapshots, overlay lower layers) or deletes for everyone (NFS/SMB/FUSE).
+
+On a terminal the preview is coloured by meaning: the target line and the total size are bold, sizes are emphasised by their share of the total (≥ 25 % bold, < 1 % dim), folders are blue, the directory part of a path is dimmed so the name reads first, changes younger than 10 minutes are yellow, and a red ⚠ marks work or data that may exist nowhere else (unpushed git work, other users' files). `--color=never`, `NO_COLOR` or output to a pipe/file give plain text.
 
 More detail:
 
@@ -91,14 +94,14 @@ For whole disks (e.g. returning a rented server) file-level tools are the wrong 
 When some blocked entries could be removed by root (owned by someone else: parent directory not writable, sticky directory, unreadable directory, unwritable secret), the prompt offers to re-run the whole command elevated:
 
 ```text
-Plan incomplete: 4 entries (312 MiB) blocked — 3 need root, 1 immutable.
-  [y] delete the rest (2.9 GiB)
+Plan incomplete: 4 entries (312.0 MiB on disk) blocked — 3 need root, 1 immutable.
+  [y] delete the rest (2.9 GiB on disk)
   [e] elevate: re-run with sudo (root can remove 3 of 4)
   [r] re-check
   [N] cancel
 ```
 
-- `e` deletes nothing itself. It runs `sudo <rmshred> <your arguments>` in the same directory; root analyzes from scratch, shows its own summary and asks again — `--yes` is never added. rmshred then exits with the child's exit code (if sudo itself fails, e.g. on a wrong password, that is sudo's code, usually 1). Ctrl-C goes to the child; the waiting parent ignores it.
+- `e` deletes nothing itself. It runs `sudo <rmshred> <your arguments>` in the same directory; root analyzes from scratch, shows its own preview and asks again — `--yes` is never added. rmshred then exits with the child's exit code (if sudo itself fails, e.g. on a wrong password, that is sudo's code, usually 1). Ctrl-C goes to the child; the waiting parent ignores it.
 - Your config survives: sudo usually sets `HOME=/root`, so the child gets `--config <your config file>` (or `--no-config` if you have none, so root's own config is not used either) and `--protect <your home>`. The full command line is printed before it runs.
 - Offered only when it helps — at least one blocked entry that root can remove; not for immutable flags, read-only filesystems, mount points, locks or the parent of a target — and only interactively: not when already root, not with `--yes`/`-f`, `--partial` or `--check`, not without a terminal, and not if sudo is not in `PATH`. If *nothing* can be deleted with your rights, the same prompt is shown without `[y]` (cancel exits 3, as before).
 - `elevate = "doas"` or `elevate = "run0"` in the config uses that tool instead of sudo.

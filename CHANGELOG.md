@@ -18,6 +18,7 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 - The blocked prompt shows sizes and a per-reason breakdown (`4 entries (312 MiB on disk) blocked — 3 need root, 1 immutable`) with one choice per line. When nothing can be deleted but root could help, it is shown without `[y]` (previously: no prompt, exit 3; cancelling still exits 3).
 - `-v` no longer lists every entry or every action; that is `-vv` now.
 - "fix → delete" is no longer a separate row (it was part of delete/shred); it is a note below the categories.
+- `--help` describes the preview levels and `[e]`, `--color` and the `--git` root restriction.
 
 ### Fixed
 - The headline size counted sparse files at their apparent size and included blocked/skipped entries (a 36 MB tree showed as 10 GiB).

@@ -15,7 +15,7 @@
 
 - [SemVer](https://semver.org/).
 - `Cargo.toml` on `develop` always carries the **next** version to be released (e.g. `1.0.0-alpha.1`). It is bumped right after each release.
-- Pre-release ladder for 1.0.0:
+- Pre-release ladder (used up to 1.0.0; 1.0.0 itself was released without the beta/rc gates — the Windows backend was never executed, see the CHANGELOG):
 
 | Tag | Gate |
 |---|---|
