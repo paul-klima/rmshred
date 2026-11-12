@@ -7,6 +7,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod elevate;
 pub mod model;
 pub mod options;
 pub mod overwrite;

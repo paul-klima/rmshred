@@ -59,6 +59,9 @@ Permissions
                                    ownership only as the last resort, always listed as a warning.
                                    Not elevated → entries are 'blocked: run elevated'
   --no-take-ownership (Windows)    never use privileges, never touch owners/ACLs
+  (prompt, Linux, not root)        blocked entries root could remove → the blocked prompt offers
+                                   [e]: re-run the whole command via sudo (config `elevate`:
+                                   sudo | doas | run0); see §2.2
   --partial                        proceed even if some entries are blocked (default: ask)
 
 Secrets
@@ -98,10 +101,14 @@ Analyzing D:\work\old-project … 48 213 entries, 1.9 GiB  (NTFS, SSD)
     └─ locked      2   .vs\…\*.vsidx            held by devenv.exe (PID 4711)  → close Visual Studio
   skip                12   junction → C:\shared (link removed, target untouched)
 
-Plan incomplete: 2 entries blocked. Delete everything else to free space? [y/N]
+Plan incomplete: 2 entries (1.2 MiB) blocked — 2 locked.
+  [y] delete the rest (1.9 GiB)
+  [r] re-check
+  [N] cancel
 ```
 
 - Lines are aggregated by reason and directory, and every `blocked` group carries an actionable remedy. `-v` lists every entry.
+- **Elevation (Linux).** If at least one blocked entry would be removable by root (`Blocked::elevation_would_help`: parent not writable, sticky dir, unlistable dir, unwritable secret — not immutable, read-only fs, mount point, locked, parent of a target, error), the prompt adds `[e] elevate: re-run with sudo (root can remove X of Y)`. Choosing it changes nothing: the parent runs `sudo <current_exe> --config <resolved config> | --no-config --protect <home> <original args>` in the same directory, waits (ignoring SIGINT/SIGTERM/SIGHUP, which the child handles) and exits with the child's code. Root re-analyzes from scratch and asks again; `--yes` is never added and the old plan is never passed on. The config path is resolved before elevating because sudo resets `HOME`; without a config file the child gets `--no-config`, so root's own config is not used. Not offered when already root, with `--yes`/`-f`/`--partial`/`--check`, without a TTY, or if the tool is not in `PATH`. When nothing at all can be deleted, the prompt is shown without `[y]`. Windows keeps the "run elevated" remedy and has no `[e]`.
 
 ### 2.3 Execution output
 
@@ -114,6 +121,7 @@ Plan incomplete: 2 entries blocked. Delete everything else to free space? [y/N]
   - 3 = plan incomplete (`--check` found blocked entries, or blocked entries without `--partial`)
   - 4 = declined at the prompt
   - 130 = interrupted (lists what remains)
+  - after `[e] elevate`: the elevated child's code (or the elevation tool's own, e.g. sudo's 1 on failed authentication)
 
 ---
 
@@ -332,6 +340,7 @@ src/
 | 8 | Flag for overwriting every file | **`--shred-all`**: it applies exactly the shred procedure of §3.4, so the name matches the tool and the plan status `shred`. |
 | 9 | Behaviour on storage where overwriting doesn't help | Secrets are always overwritten, with a warning; `--shred-all` is downgraded (best-effort → ask, ineffective → plain delete), with `--shred-all=always` to force (see §3.4). |
 | 10 | Hard-linked secrets | **Deleted without overwriting** and listed in the summary: the shared content may be reachable outside the target. |
+| 11 | Entries only root can remove (Linux) | **Offer `[e]`** at the blocked prompt: re-run the whole command via sudo (or `doas` / `run0`); nothing is deleted first, root re-analyzes and asks again. Config and home protection are passed explicitly (`--config`/`--no-config`, `--protect`). See §2.2. |
 
 ---
 

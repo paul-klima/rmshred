@@ -15,7 +15,7 @@ use crate::report::{self, Sink};
 use crate::secrets::SecretMatcher;
 use crate::summary::{self, Summary};
 use crate::ui::{self, human_bytes, Style};
-use crate::{config, platform, policy};
+use crate::{config, elevate, platform, policy};
 
 /// Exit codes (also documented in the README).
 pub mod exit {
@@ -147,12 +147,19 @@ pub struct Args {
 }
 
 /// 0 = analysing / prompting (Ctrl-C exits at once, nothing changed),
-/// 1 = executing (first Ctrl-C finishes the current entry).
+/// 1 = executing (first Ctrl-C finishes the current entry),
+/// 2 = waiting for the elevated child (ignored: the child gets the signal
+/// too and handles it; exiting here would leave it running unattended).
 static PHASE: AtomicU8 = AtomicU8::new(0);
+const PHASE_ELEVATED_CHILD: u8 = 2;
 
 fn install_signal_handler(flag: Arc<AtomicBool>) {
     let _ = ctrlc::set_handler(move || {
-        if PHASE.load(Ordering::SeqCst) == 0 {
+        let phase = PHASE.load(Ordering::SeqCst);
+        if phase == PHASE_ELEVATED_CHILD {
+            return;
+        }
+        if phase == 0 {
             eprintln!("\nInterrupted — nothing was changed.");
             std::process::exit(exit::INTERRUPTED as i32);
         }
@@ -272,6 +279,18 @@ fn run_with(args: Args) -> Result<u8, String> {
             });
         }
         if s.actionable() == 0 {
+            // Everything is blocked: if root could remove some of it, offer
+            // to re-run elevated (only ever interactively).
+            if s.blocked_count() > 0 && !args.partial {
+                let stats = elevate::blocked_stats(&plan);
+                if let Some(tool) = elevation_offer(&args, &cfg, assume_yes, &stats) {
+                    match ui::ask(&elevate::prompt(&stats, false, Some(tool.0))) {
+                        Some('e') => return run_elevated(&args, tool),
+                        Some('r') => continue,
+                        _ => return Ok(exit::INCOMPLETE),
+                    }
+                }
+            }
             if !args.quiet {
                 println!("\nNothing to delete.");
             }
@@ -316,12 +335,13 @@ fn run_with(args: Args) -> Result<u8, String> {
                 return Ok(exit::INCOMPLETE);
             }
             require_tty()?;
-            match ui::ask(&format!(
-                "\nPlan incomplete: {blocked} entr{} blocked. Delete everything else to free space? [y/N/r=re-check]",
-                if blocked == 1 { "y" } else { "ies" }
-            )) {
-                Some('y') => {}
-                Some('r') => continue,
+            let stats = elevate::blocked_stats(&plan);
+            let offer = elevation_offer(&args, &cfg, assume_yes, &stats);
+            let answer = ui::ask(&elevate::prompt(&stats, true, offer.as_ref().map(|t| t.0)));
+            match (answer, offer) {
+                (Some('y'), _) => {}
+                (Some('e'), Some(tool)) => return run_elevated(&args, tool),
+                (Some('r'), _) => continue,
                 _ => return Ok(exit::ABORTED),
             }
         } else if !assume_yes {
@@ -340,6 +360,63 @@ fn run_with(args: Args) -> Result<u8, String> {
             }
         }
         return pool.install(|| execute(&args, &plan, &ctx, &s, &style, missing_fatal));
+    }
+}
+
+/// The elevation tool and its resolved path, if `[e] elevate` should be
+/// offered (see `elevate::should_offer`). Linux only.
+fn elevation_offer(
+    args: &Args,
+    cfg: &config::Config,
+    assume_yes: bool,
+    stats: &elevate::BlockedStats,
+) -> Option<(elevate::Tool, PathBuf)> {
+    let supported = cfg!(target_os = "linux");
+    let tool_path = if supported {
+        elevate::find_in_path(cfg.elevate.program(), std::env::var_os("PATH").as_deref())
+    } else {
+        None
+    };
+    let c = elevate::OfferCtx {
+        elevated: platform::is_elevated(),
+        assume_yes,
+        stdin_tty: ui::stdin_is_tty(),
+        check: args.check,
+        supported,
+        tool_found: tool_path.is_some(),
+    };
+    if elevate::should_offer(c, stats) {
+        tool_path.map(|p| (cfg.elevate, p))
+    } else {
+        None
+    }
+}
+
+/// Re-run the whole command (same arguments, same directory) as root and
+/// return the child's exit code. Nothing has been changed at this point; the
+/// child analyzes from scratch and asks for confirmation itself.
+fn run_elevated(args: &Args, (tool, tool_path): (elevate::Tool, PathBuf)) -> Result<u8, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate rmshred itself: {e}"))?;
+    let default = options::default_config_path().map(|p| std::path::absolute(&p).unwrap_or(p));
+    let config = elevate::child_config(args.config.is_some(), args.no_config, default, |p| {
+        p.exists()
+    });
+    let home = options::home_dir();
+    let user_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let cmd = elevate::child_command(&tool_path, &exe, &config, home.as_deref(), &user_args);
+    eprintln!(
+        "\nNothing was changed. Re-running as root with {}:\n  {}\n",
+        tool.program(),
+        elevate::display(&cmd)
+    );
+    PHASE.store(PHASE_ELEVATED_CHILD, Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+        elevate::run(&cmd)
+    }
+    #[cfg(not(unix))]
+    {
+        Err("elevation is not supported on this platform".into())
     }
 }
 

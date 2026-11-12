@@ -41,7 +41,7 @@ Analyzed repo — 13 entries, 31 B
 | `shred` | secret: overwritten (3 random + 1 zero pass, rounded to the block size, only allocated ranges), truncated, renamed, deleted |
 | `fix → delete` | needs a permission change first — only on entries you own, only inside the target, only after confirmation (`--no-fix` to forbid) |
 | `opaque` | an unreadable directory of yours: made readable, then its contents are handled by the same rules |
-| `blocked` | cannot be removed with your rights; listed with reason and remedy. With blocked entries rmshred asks whether to delete the rest; `--partial` says yes non-interactively |
+| `blocked` | cannot be removed with your rights; listed with reason and remedy. With blocked entries rmshred asks whether to delete the rest (or, on Linux, to re-run with sudo — see below); `--partial` says yes non-interactively |
 | `skip` / `kept` | excluded, other filesystem (use `--cross-fs`), or a directory that stays because something inside stays |
 
 ## How effective is overwriting?
@@ -65,6 +65,25 @@ For whole disks (e.g. returning a rented server) file-level tools are the wrong 
 - No crossing into other filesystems / mount points unless `--cross-fs`.
 - Ctrl-C during analysis exits immediately; during deletion it finishes the current entries and reports what is left (exit 130).
 
+## Entries that need root (Linux)
+
+When some blocked entries could be removed by root (owned by someone else: parent directory not writable, sticky directory, unreadable directory, unwritable secret), the prompt offers to re-run the whole command elevated:
+
+```text
+Plan incomplete: 4 entries (312 MiB) blocked — 3 need root, 1 immutable.
+  [y] delete the rest (2.9 GiB)
+  [e] elevate: re-run with sudo (root can remove 3 of 4)
+  [r] re-check
+  [N] cancel
+```
+
+- `e` deletes nothing itself. It runs `sudo <rmshred> <your arguments>` in the same directory; root analyzes from scratch, shows its own summary and asks again — `--yes` is never added. rmshred then exits with the child's exit code (if sudo itself fails, e.g. on a wrong password, that is sudo's code, usually 1). Ctrl-C goes to the child; the waiting parent ignores it.
+- Your config survives: sudo usually sets `HOME=/root`, so the child gets `--config <your config file>` (or `--no-config` if you have none, so root's own config is not used either) and `--protect <your home>`. The full command line is printed before it runs.
+- Offered only when it helps — at least one blocked entry that root can remove; not for immutable flags, read-only filesystems, mount points, locks or the parent of a target — and only interactively: not when already root, not with `--yes`/`-f`, `--partial` or `--check`, not without a terminal, and not if sudo is not in `PATH`. If *nothing* can be deleted with your rights, the same prompt is shown without `[y]` (cancel exits 3, as before).
+- `elevate = "doas"` or `elevate = "run0"` in the config uses that tool instead of sudo.
+- The child writes `--log` as root (mode 0600, so only root can read it) and rewrites the `--plan-out` file.
+- Windows has no `e`; such entries say "run rmshred elevated (as Administrator)".
+
 ## Windows
 
 - All operations are relative to open directory handles (`NtCreateFile`); paths longer than `MAX_PATH` work without `\\?\` tricks, and junctions/symlinks are removed, never followed.
@@ -79,13 +98,15 @@ For whole disks (e.g. returning a rented server) file-level tools are the wrong 
 
 `0` done · `1` partial (failures, kept entries, missing paths) · `2` error / nothing done · `3` plan incomplete (`--check` with blocked entries, or blocked entries without `--partial`) · `4` declined at the prompt · `130` interrupted
 
-Notes: `-f` implies `--yes` but **not** `--partial` — a plan with blocked entries is refused (exit 3) unless `--partial` is given. If everything is blocked, `--partial` has nothing to do and also exits 3. `--log`/`--plan-out` must not point inside a target.
+Notes: `-f` implies `--yes` but **not** `--partial` — a plan with blocked entries is refused (exit 3) unless `--partial` is given. If everything is blocked, `--partial` has nothing to do and also exits 3. `--log`/`--plan-out` must not point inside a target. After `[e] elevate` the exit code is the elevated run's (or sudo's, if it fails before starting rmshred).
 
 ## Configuration
 
 Optional, `~/.config/rmshred/config.toml` (Linux) or `%APPDATA%\rmshred\config.toml` (Windows). Unknown keys are errors; lists only add to the built-in defaults. `--config FILE` reads another file, `--no-config` none at all; `--protect PATH` (repeatable) adds a protected path on the command line.
 
 ```toml
+elevate = "sudo"                          # Linux: sudo | doas | run0, for the [e] prompt choice
+
 [secrets]
 patterns = ["*.sqlite", "backup-*.tar"]   # additional secret patterns
 sniff = true                              # content sniffing of small files
