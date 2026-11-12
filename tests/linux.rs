@@ -464,6 +464,38 @@ fn refuses_protected_and_dot_paths() {
 }
 
 #[test]
+fn protect_flag_refuses_the_path_and_its_ancestors() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("data/keep/x"), "x");
+    for p in ["data", "data/keep"] {
+        let o = run(t.path(), &["--check", "--protect", "data/keep", p]);
+        assert_eq!(code(&o), 2, "{p}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(
+        code(&run(
+            t.path(),
+            &["--check", "--protect", "data/keep", "data/keep/x"]
+        )),
+        0
+    );
+}
+
+#[test]
+fn no_config_ignores_the_default_config() {
+    let t = tempfile::tempdir().unwrap();
+    // `run` points XDG_CONFIG_HOME at <dir>/no-config: put a broken config there.
+    write(&t.path().join("no-config/rmshred/config.toml"), "[bogus]");
+    write(&t.path().join("d/x"), "x");
+    assert_eq!(code(&run(t.path(), &["--check", "d"])), 2);
+    assert_eq!(code(&run(t.path(), &["--check", "--no-config", "d"])), 0);
+    let o = run(
+        t.path(),
+        &["--check", "--no-config", "--config", "c.toml", "d"],
+    );
+    assert_eq!(code(&o), 2, "--config and --no-config conflict");
+}
+
+#[test]
 fn missing_paths_and_force() {
     let t = tempfile::tempdir().unwrap();
     assert_eq!(code(&run(t.path(), &["-y", "nope"])), 2);

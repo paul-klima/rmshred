@@ -10,8 +10,11 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 - `-v` enriched preview (size tree, largest and newest files, file types, owners); `-vv` lists every entry sorted by path.
 - `--git`: also run `git status` in repos inside the targets (opt-in; refused when elevated).
 - The confirmation prompts name the target and show the size on disk.
+- `--no-config` (read no config file) and `--protect PATH` (repeatable, like `[protect] paths`).
+- Linux: when blocked entries could be removed by root, the blocked prompt offers `[e] elevate`, which re-runs the whole command with sudo (config key `elevate = "sudo" | "doas" | "run0"`). Nothing is deleted first; root re-analyzes and asks again. The user's config is passed explicitly (`--config` / `--no-config`) together with `--protect <home>`, since sudo resets `HOME`. Not offered when already root, with `--yes`/`-f`/`--partial`/`--check`, without a terminal, or without the tool in `PATH`.
 
 ### Changed
+- The blocked prompt shows sizes and a per-reason breakdown (`4 entries (312 MiB on disk) blocked — 3 need root, 1 immutable`) with one choice per line. When nothing can be deleted but root could help, it is shown without `[y]` (previously: no prompt, exit 3; cancelling still exits 3).
 - `-v` no longer lists every entry or every action; that is `-vv` now.
 - "fix → delete" is no longer a separate row (it was part of delete/shred); it is a note below the categories.
 

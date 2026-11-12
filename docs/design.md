@@ -59,6 +59,9 @@ Permissions
                                    ownership only as the last resort, always listed as a warning.
                                    Not elevated → entries are 'blocked: run elevated'
   --no-take-ownership (Windows)    never use privileges, never touch owners/ACLs
+  (prompt, Linux, not root)        blocked entries root could remove → the blocked prompt offers
+                                   [e]: re-run the whole command via sudo (config `elevate`:
+                                   sudo | doas | run0); see §2.2
   --partial                        proceed even if some entries are blocked (default: ask)
 
 Secrets
@@ -85,6 +88,8 @@ Output
   -q, --color, --log <FILE>        (log mode 0600, full relative paths, records skips)
   --plan-out <FILE.json>           write the analysed plan (for review / audit)
   --config <FILE>                  alternative config file
+  --no-config                      read no config file at all
+  --protect <PATH>                 additional protected path (like `[protect] paths`)
 ```
 
 ### 2.2 Analysis output (example)
@@ -106,7 +111,10 @@ Delete D:\work\old-project\  → gone afterwards
   ⚠ git repo old-project: no remote: its commits exist only here
   ⚠ overwriting 9 file(s) on NTFS on SSD is best-effort: SSD: wear levelling may keep old copies; …
 
-Plan incomplete: 2 entries blocked, 312.0 KiB stays. Delete everything else (48,206 entries, 1.9 GiB on disk)? [y/N/r=re-check]
+Plan incomplete: 2 entries (8.0 KiB on disk) blocked — 2 locked.
+  [y] delete the rest (1.9 GiB on disk)
+  [r] re-check
+  [N] cancel
 ```
 
 The preview answers three questions before anything is changed (design principle "analyze first", §1.5):
@@ -121,6 +129,10 @@ Warnings are printed last, next to the prompt. The data is free: `statx` already
 
 **Levels.** Default as above. `-v` replaces the contents line with a size tree (children ≥ 2 % of the target, expanded when ≥ 10 %, depth ≤ 4, ≤ 50 lines) and adds largest/newest files, file types and owners. `-vv` prints every entry sorted by path first (closing the pipe, e.g. `| head`, is not an error).
 
+
+- Lines are aggregated by reason and directory, and every `blocked` group carries an actionable remedy.
+- **Elevation (Linux).** If at least one blocked entry would be removable by root (`Blocked::elevation_would_help`: parent not writable, sticky dir, unlistable dir, unwritable secret — not immutable, read-only fs, mount point, locked, parent of a target, error), the prompt adds `[e] elevate: re-run with sudo (root can remove X of Y)`. Choosing it changes nothing: the parent runs `sudo <current_exe> --config <resolved config> | --no-config --protect <home> <original args>` in the same directory, waits (ignoring SIGINT/SIGTERM/SIGHUP, which the child handles) and exits with the child's code. Root re-analyzes from scratch and asks again; `--yes` is never added and the old plan is never passed on. The config path is resolved before elevating because sudo resets `HOME`; without a config file the child gets `--no-config`, so root's own config is not used. Not offered when already root, with `--yes`/`-f`/`--partial`/`--check`, without a TTY, or if the tool is not in `PATH`. When nothing at all can be deleted, the prompt is shown without `[y]`. Windows keeps the "run elevated" remedy and has no `[e]`.
+
 ### 2.3 Execution output
 
 - A progress bar with entries/s and bytes for secrets.
@@ -132,6 +144,7 @@ Warnings are printed last, next to the prompt. The data is free: `statx` already
   - 3 = plan incomplete (`--check` found blocked entries, or blocked entries without `--partial`)
   - 4 = declined at the prompt
   - 130 = interrupted (lists what remains)
+  - after `[e] elevate`: the elevated child's code (or the elevation tool's own, e.g. sudo's 1 on failed authentication)
 
 ---
 
@@ -350,6 +363,7 @@ src/
 | 8 | Flag for overwriting every file | **`--shred-all`**: it applies exactly the shred procedure of §3.4, so the name matches the tool and the plan status `shred`. |
 | 9 | Behaviour on storage where overwriting doesn't help | Secrets are always overwritten, with a warning; `--shred-all` is downgraded (best-effort → ask, ineffective → plain delete), with `--shred-all=always` to force (see §3.4). |
 | 10 | Hard-linked secrets | **Deleted without overwriting** and listed in the summary: the shared content may be reachable outside the target. |
+| 11 | Entries only root can remove (Linux) | **Offer `[e]`** at the blocked prompt: re-run the whole command via sudo (or `doas` / `run0`); nothing is deleted first, root re-analyzes and asks again. Config and home protection are passed explicitly (`--config`/`--no-config`, `--protect`). See §2.2. |
 
 ---
 

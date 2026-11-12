@@ -153,6 +153,49 @@ pub enum Blocked {
 }
 
 impl Blocked {
+    /// Would running as root / Administrator remove this entry? True for
+    /// owner and permission reasons only; flags, read-only filesystems, mount
+    /// points, locks, the parent of a target (never changed) and errors stay
+    /// blocked for root too.
+    pub fn elevation_would_help(&self) -> bool {
+        match self {
+            Blocked::ParentNotWritable { .. }
+            | Blocked::StickyNotOwner { .. }
+            | Blocked::NotListable { .. }
+            | Blocked::SecretNotWritable { .. } => true,
+            Blocked::AccessDenied {
+                elevation_would_help,
+            } => *elevation_would_help,
+            Blocked::Immutable
+            | Blocked::ParentImmutable
+            | Blocked::Locked { .. }
+            | Blocked::MountPoint
+            | Blocked::ReadOnlyFs
+            | Blocked::RootParentNotWritable
+            | Blocked::Error { .. } => false,
+        }
+    }
+
+    /// Very short category for one-line breakdowns ("3 need root, 1 immutable").
+    pub fn category_label(&self) -> &'static str {
+        match self {
+            Blocked::ParentNotWritable { .. }
+            | Blocked::StickyNotOwner { .. }
+            | Blocked::NotListable { .. }
+            | Blocked::SecretNotWritable { .. } => "need root",
+            Blocked::AccessDenied {
+                elevation_would_help: true,
+            } => "need Administrator",
+            Blocked::AccessDenied { .. } => "access denied",
+            Blocked::Immutable | Blocked::ParentImmutable => "immutable",
+            Blocked::Locked { .. } => "locked",
+            Blocked::MountPoint => "mount point",
+            Blocked::ReadOnlyFs => "read-only fs",
+            Blocked::RootParentNotWritable => "parent of target not writable",
+            Blocked::Error { .. } => "error",
+        }
+    }
+
     /// Short key used to group entries in the summary.
     pub fn key(&self) -> String {
         match self {
@@ -363,6 +406,40 @@ mod tests {
         n.action = Action::Skip(SkipReason::Excluded);
         finalize(&mut n);
         assert!(n.keep);
+    }
+
+    #[test]
+    fn elevation_helps_only_for_owner_and_permission_reasons() {
+        let owner = || "bob".to_string();
+        for b in [
+            Blocked::ParentNotWritable { owner: owner() },
+            Blocked::StickyNotOwner { owner: owner() },
+            Blocked::NotListable { owner: owner() },
+            Blocked::SecretNotWritable { owner: owner() },
+            Blocked::AccessDenied {
+                elevation_would_help: true,
+            },
+        ] {
+            assert!(b.elevation_would_help(), "{b:?}");
+            assert!(b.category_label().starts_with("need "), "{b:?}");
+        }
+        for b in [
+            Blocked::Immutable,
+            Blocked::ParentImmutable,
+            Blocked::ReadOnlyFs,
+            Blocked::MountPoint,
+            Blocked::RootParentNotWritable,
+            Blocked::Locked { holders: vec![] },
+            Blocked::Error {
+                message: "x".into(),
+            },
+            Blocked::AccessDenied {
+                elevation_would_help: false,
+            },
+        ] {
+            assert!(!b.elevation_would_help(), "{b:?}");
+            assert!(!b.category_label().starts_with("need "), "{b:?}");
+        }
     }
 
     #[test]

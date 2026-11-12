@@ -9,6 +9,8 @@ use serde::Deserialize;
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// Linux: program used to re-run as root when offered (sudo, doas, run0).
+    pub elevate: crate::elevate::Tool,
     pub secrets: SecretsConfig,
     pub protect: ProtectConfig,
     pub exclude: ExcludeConfig,
@@ -76,5 +78,13 @@ mod tests {
         assert_eq!(c.secrets.patterns, vec!["*.db"]);
         assert_eq!(c.secrets.passes, 3);
         assert!(c.secrets.sniff);
+        assert_eq!(c.elevate, crate::elevate::Tool::Sudo);
+    }
+
+    #[test]
+    fn elevate_tool() {
+        let c: Config = toml::from_str("elevate = 'doas'\n[secrets]\nsniff = false").unwrap();
+        assert_eq!(c.elevate, crate::elevate::Tool::Doas);
+        assert!(toml::from_str::<Config>("elevate = 'su'").is_err());
     }
 }
