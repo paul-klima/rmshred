@@ -4,6 +4,10 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-11-12
+
+Released without the beta/rc gates of `docs/git-workflow.md`: the Windows backend has only been cross-compiled, never executed on Windows, and `[e] elevate` has only been tested with a stand-in for sudo. Treat Windows as untested.
+
 ### Added
 - New pre-delete preview: per target the resolved absolute path and whether it is gone afterwards or stays, files/dirs, space **on disk** (hard links counted once, apparent size when it differs), the newest change, and the contents sorted by size (small targets: every entry). A `stays` line shows what remains and how much space it keeps.
 - Warnings next to the prompt: git repos with no remote, unpushed branches or stashes (read from `.git`, git is not run), files modified in the last 10 minutes, entries owned by other users, hard links whose space is not freed, filesystems where deleting frees nothing (snapshots, overlay) or deletes for everyone (network/FUSE).
