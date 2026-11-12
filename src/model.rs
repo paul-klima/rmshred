@@ -223,7 +223,14 @@ pub struct Node {
     pub name: OsString,
     pub kind: Kind,
     pub id: ObjectId,
+    /// Apparent size (files only).
     pub size: u64,
+    /// Allocated bytes on disk (files and directories; 0 if unknown).
+    pub disk: u64,
+    /// Last modification, seconds since the Unix epoch (0 = unknown).
+    pub mtime: i64,
+    /// Owner uid if it is not the user running rmshred (Linux only).
+    pub foreign: Option<u32>,
     pub nlink: u32,
     pub action: Action,
     pub status: Status,
@@ -249,6 +256,9 @@ impl Node {
             kind,
             id,
             size: 0,
+            disk: 0,
+            mtime: 0,
+            foreign: None,
             nlink: 1,
             action: Action::Delete,
             status: Status::Ready,

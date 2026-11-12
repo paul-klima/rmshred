@@ -36,6 +36,8 @@ pub const STATX_MASK: StatxFlags = StatxFlags::TYPE
     .union(StatxFlags::UID)
     .union(StatxFlags::INO)
     .union(StatxFlags::SIZE)
+    .union(StatxFlags::BLOCKS)
+    .union(StatxFlags::MTIME)
     .union(StatxFlags::MNT_ID);
 
 pub fn statx_at<Fd: AsFd>(dfd: Fd, name: &CStr) -> Result<Statx, Errno> {

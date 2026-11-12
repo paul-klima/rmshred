@@ -138,6 +138,7 @@ impl StorageCache {
                 note: Some(
                     "NTFS compression: overwrites are compressed and land in new clusters".into(),
                 ),
+                delete_note: info.delete_note,
             };
         } else if nature == FsNature::InPlace {
             if let Some(n) = info.note.as_mut() {

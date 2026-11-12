@@ -124,7 +124,7 @@ impl Scanner<'_> {
         let entries = sys::read_dir(dir)?;
         Ok(entries
             .into_par_iter()
-            .filter_map(|e| self.scan_entry(dir, &e.name, e.attrs, e.tag, e.size, storage, rel))
+            .filter_map(|e| self.scan_entry(dir, &e.name, e.attrs, e.tag, e.meta, storage, rel))
             .collect())
     }
 
@@ -135,10 +135,11 @@ impl Scanner<'_> {
         name: &[u16],
         attrs: u32,
         tag: u32,
-        size: u64,
+        meta: sys::EntryMeta,
         storage: usize,
         parent_rel: &Path,
     ) -> Option<Node> {
+        let size = meta.size;
         let os_name = sys::os_string(name);
         let rel = parent_rel.join(&os_name);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -146,6 +147,8 @@ impl Scanner<'_> {
         let kind = kind_of(attrs, tag);
         let mut n = Node::new(os_name, kind, Default::default());
         n.size = if kind == Kind::File { size } else { 0 };
+        n.disk = meta.alloc;
+        n.mtime = meta.mtime;
         n.storage = storage;
         let reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         if reparse && is_cloud_tag(tag) {
@@ -453,6 +456,11 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
                 Ok(h) => {
                     let (a, t) = sys::attr_tag(&h).unwrap_or((0, 0));
                     let size = sys::file_size(&h).unwrap_or(0);
+                    let size = sys::EntryMeta {
+                        size,
+                        alloc: size,
+                        mtime: 0,
+                    };
                     let resolved = sys::final_path(&h).map(|w| PathBuf::from(sys::os_string(&w)));
                     (a, t, size, resolved)
                 }
@@ -466,7 +474,16 @@ pub fn analyze(paths: &[PathBuf], ctx: &Ctx, protector: &Protector) -> Plan {
                     match std::fs::symlink_metadata(&canonical) {
                         Ok(m) => {
                             use std::os::windows::fs::MetadataExt;
-                            (m.file_attributes(), 0, m.len(), sys::long_path(&canonical))
+                            (
+                                m.file_attributes(),
+                                0,
+                                sys::EntryMeta {
+                                    size: m.len(),
+                                    alloc: m.len(),
+                                    mtime: 0,
+                                },
+                                sys::long_path(&canonical),
+                            )
                         }
                         Err(e) => {
                             fail(&mut plan, e.to_string());
