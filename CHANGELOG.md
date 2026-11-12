@@ -4,6 +4,9 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added
+- `--no-config` (read no config file) and `--protect PATH` (repeatable, like `[protect] paths`).
+
 ## [1.0.0-alpha.2] — Windows backend (untested on Windows)
 
 ### Added

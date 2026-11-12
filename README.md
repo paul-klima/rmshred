@@ -83,7 +83,7 @@ Notes: `-f` implies `--yes` but **not** `--partial` — a plan with blocked entr
 
 ## Configuration
 
-Optional, `~/.config/rmshred/config.toml` (Linux) or `%APPDATA%\rmshred\config.toml` (Windows). Unknown keys are errors; lists only add to the built-in defaults.
+Optional, `~/.config/rmshred/config.toml` (Linux) or `%APPDATA%\rmshred\config.toml` (Windows). Unknown keys are errors; lists only add to the built-in defaults. `--config FILE` reads another file, `--no-config` none at all; `--protect PATH` (repeatable) adds a protected path on the command line.
 
 ```toml
 [secrets]

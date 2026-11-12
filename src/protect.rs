@@ -220,6 +220,22 @@ mod tests {
         }
     }
 
+    /// After `sudo`, HOME is usually /root. The invoking user's home must
+    /// still be refused: by the `/home/*` rule, and — for homes elsewhere —
+    /// because the elevated child gets it via `--protect`.
+    #[test]
+    fn user_home_stays_protected_when_running_as_root() {
+        let root = Protector::new(Some("/root".into()), &["/data/alice".into()]);
+        for bad in ["/home/alice", "/home", "/data/alice", "/data", "/root"] {
+            assert!(
+                root.check(Path::new(bad)).is_err(),
+                "{bad} should be refused"
+            );
+        }
+        assert!(root.check(Path::new("/home/alice/project")).is_ok());
+        assert!(root.check(Path::new("/data/alice/tmp")).is_ok());
+    }
+
     #[test]
     fn ancestor_check_respects_component_boundaries() {
         let p = Protector::new(None, &["/data/keep".into()]);

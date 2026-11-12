@@ -81,6 +81,8 @@ Output
   -v / -q, --color, --log <FILE>   (log mode 0600, full relative paths, records skips)
   --plan-out <FILE.json>           write the analysed plan (for review / audit)
   --config <FILE>                  alternative config file
+  --no-config                      read no config file at all
+  --protect <PATH>                 additional protected path (like `[protect] paths`)
 ```
 
 ### 2.2 Analysis output (example)

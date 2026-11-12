@@ -136,6 +136,14 @@ pub struct Args {
     /// Config file (default: ~/.config/rmshred/config.toml or %APPDATA%\rmshred\config.toml)
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
+
+    /// Don't read any config file (not even the default one)
+    #[arg(long, conflicts_with = "config")]
+    pub no_config: bool,
+
+    /// Additional protected path, like `[protect] paths` in the config (repeatable)
+    #[arg(long = "protect", value_name = "PATH")]
+    pub protect: Vec<PathBuf>,
 }
 
 /// 0 = analysing / prompting (Ctrl-C exits at once, nothing changed),
@@ -204,7 +212,11 @@ fn build_ctx(
 }
 
 fn run_with(args: Args) -> Result<u8, String> {
-    let cfg = config::load(args.config.as_deref(), options::default_config_path())?;
+    let cfg = if args.no_config {
+        config::Config::default()
+    } else {
+        config::load(args.config.as_deref(), options::default_config_path())?
+    };
     let interrupted = Arc::new(AtomicBool::new(false));
     let ctx = build_ctx(&args, &cfg, interrupted.clone())?;
     install_signal_handler(interrupted);
@@ -216,7 +228,13 @@ fn run_with(args: Args) -> Result<u8, String> {
         pool = pool.num_threads(j.max(1));
     }
     let pool = pool.build().map_err(|e| e.to_string())?;
-    let protector = Protector::new(options::home_dir(), &cfg.protect.paths);
+    let mut protected = cfg.protect.paths.clone();
+    protected.extend(
+        args.protect
+            .iter()
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())),
+    );
+    let protector = Protector::new(options::home_dir(), &protected);
     let style = Style::new(&args.color, std::io::stdout().is_terminal());
     let assume_yes = args.yes || args.force;
 
