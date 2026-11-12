@@ -10,6 +10,7 @@ use clap::Parser;
 
 use crate::model::Plan;
 use crate::options::{self, Ctx, Excludes, Options, ShredAll};
+use crate::preview::{self, Level};
 use crate::protect::Protector;
 use crate::report::{self, Sink};
 use crate::secrets::SecretMatcher;
@@ -114,9 +115,15 @@ pub struct Args {
     #[arg(short = 'j', long, value_name = "N")]
     pub jobs: Option<usize>,
 
-    /// List every entry in the analysis and every action during execution
-    #[arg(short, long)]
-    pub verbose: bool,
+    /// More detail: -v enriched preview (size tree, largest/newest files,
+    /// file types); -vv every entry, and every action during execution
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Also run `git status` in git repos inside the targets to find
+    /// uncommitted changes. Runs git there: only for repos you trust
+    #[arg(long)]
+    pub git: bool,
 
     /// Only print errors (still asks unless --yes)
     #[arg(short, long, conflicts_with = "verbose")]
@@ -204,6 +211,13 @@ fn build_ctx(
 }
 
 fn run_with(args: Args) -> Result<u8, String> {
+    if args.git && platform::is_elevated() {
+        return Err(
+            "--git runs git inside the targets, which can execute code configured in a repo; \
+             refusing while elevated"
+                .into(),
+        );
+    }
     let cfg = config::load(args.config.as_deref(), options::default_config_path())?;
     let interrupted = Arc::new(AtomicBool::new(false));
     let ctx = build_ctx(&args, &cfg, interrupted.clone())?;
@@ -299,8 +313,11 @@ fn run_with(args: Args) -> Result<u8, String> {
             }
             require_tty()?;
             match ui::ask(&format!(
-                "\nPlan incomplete: {blocked} entr{} blocked. Delete everything else to free space? [y/N/r=re-check]",
-                if blocked == 1 { "y" } else { "ies" }
+                "\nPlan incomplete: {blocked} entr{} blocked, {} stays. Delete everything else ({} entries, {} on disk)? [y/N/r=re-check]",
+                if blocked == 1 { "y" } else { "ies" },
+                human_bytes(s.stays_disk),
+                preview::thousands(s.actionable()),
+                human_bytes(s.freed)
             )) {
                 Some('y') => {}
                 Some('r') => continue,
@@ -309,10 +326,12 @@ fn run_with(args: Args) -> Result<u8, String> {
         } else if !assume_yes {
             require_tty()?;
             let q = format!(
-                "\nDelete {} entries{}? [y/N]",
-                s.actionable(),
+                "\nDelete {} ({} entries, {} on disk{})? [y/N]",
+                preview::target_label(&plan),
+                preview::thousands(s.actionable()),
+                human_bytes(s.freed),
                 if s.shred > 0 {
-                    format!(" ({} overwritten first)", s.shred)
+                    format!(", {} overwritten first", s.shred)
                 } else {
                     String::new()
                 }
@@ -378,21 +397,20 @@ fn show(args: &Args, plan: &Plan, s: &Summary, style: &Style) -> Result<(), Stri
         }
         return Ok(());
     }
+    let repos = crate::vcs::check(plan, args.git);
+    let view = preview::View {
+        plan,
+        summary: s,
+        repos: &repos,
+        level: Level::from_count(args.verbose),
+        style,
+    };
     let mut out = std::io::stdout().lock();
-    if args.verbose {
-        summary::render_entries(plan, style, &mut out).map_err(|e| e.to_string())?;
-        writeln!(out).map_err(|e| e.to_string())?;
+    match preview::render(&view, &mut out).and_then(|()| out.flush()) {
+        // `rmshred -vv … | head`: the reader is gone, that's fine.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => r.map_err(|e| e.to_string()),
     }
-    summary::render(plan, s, style, &mut out).map_err(|e| e.to_string())?;
-    if !platform::is_elevated() && s.blocked.keys().any(|k| k.starts_with("access denied")) {
-        writeln!(
-            out,
-            "  {} some entries need elevated rights",
-            style.yellow("⚠")
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    out.flush().map_err(|e| e.to_string())
 }
 
 fn execute(
@@ -409,8 +427,9 @@ fn execute(
         }
         None => None,
     };
-    let progress = !args.quiet && !args.verbose && std::io::stderr().is_terminal();
-    let sink = Sink::new(s.entries as u64, progress, args.verbose, log);
+    let per_action = args.verbose >= 2;
+    let progress = !args.quiet && !per_action && std::io::stderr().is_terminal();
+    let sink = Sink::new(s.entries as u64, progress, per_action, log);
     PHASE.store(1, Ordering::SeqCst);
     platform::execute(plan, ctx, &sink);
     sink.finish();

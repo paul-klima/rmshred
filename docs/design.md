@@ -78,7 +78,11 @@ Scope & safety
   -j <N>                           parallelism (default: auto)
 
 Output
-  -v / -q, --color, --log <FILE>   (log mode 0600, full relative paths, records skips)
+  -v                               enriched preview: size tree, largest/newest files, file types
+  -vv                              every entry (sorted), and every action during execution
+  --git                            also run `git status` in repos inside the targets (opt-in:
+                                   runs code a repo may configure; refused when elevated)
+  -q, --color, --log <FILE>        (log mode 0600, full relative paths, records skips)
   --plan-out <FILE.json>           write the analysed plan (for review / audit)
   --config <FILE>                  alternative config file
 ```
@@ -86,20 +90,36 @@ Output
 ### 2.2 Analysis output (example)
 
 ```text
-Analyzing D:\work\old-project … 48 213 entries, 1.9 GiB  (NTFS, SSD)
+Delete D:\work\old-project\  → gone afterwards
+  41,902 files · 6,311 dirs · 1.9 GiB on disk
+  newest change: 8 months ago  src\main.cpp
+  contents: build\ 1.4 GiB · .vs\ 310.0 MiB · src\ 120.0 MiB · .git\ 64.0 MiB
+            third_party\ 12.0 MiB · … 7 more (1.2 MiB)
 
-  delete          47 902   files + dirs
-  shred                9   secrets  (.env ×3, id_ed25519, *.pem ×5) – best-effort: SSD
-  fix → delete       287   read-only attribute (.git\objects)           → handled automatically
-  take ownership       1   tools\vendor\setup.exe   owner: BUILTIN\Administrators  ⚠ owner/ACL will be changed
-  blocked              2
-    └─ locked      2   .vs\…\*.vsidx            held by devenv.exe (PID 4711)  → close Visual Studio
-  skip                12   junction → C:\shared (link removed, target untouched)
+  shred            9   .env ×3, id_ed25519, *.pem ×5 (14.0 KiB, overwritten before deleting)
+  blocked          2
+    └─ locked by devenv.exe (PID 4711): 2  .vs\…\a.vsidx, .vs\…\b.vsidx
+         → close the listed program(s), then re-check
+  stays            5   312.0 KiB on disk: blocked, skipped and the folders containing them
+  permissions fixed first on 287 entries: clear read-only attribute ×287
 
-Plan incomplete: 2 entries blocked. Delete everything else to free space? [y/N]
+  ⚠ git repo old-project: no remote: its commits exist only here
+  ⚠ overwriting 9 file(s) on NTFS on SSD is best-effort: SSD: wear levelling may keep old copies; …
+
+Plan incomplete: 2 entries blocked, 312.0 KiB stays. Delete everything else (48,206 entries, 1.9 GiB on disk)? [y/N/r=re-check]
 ```
 
-- Lines are aggregated by reason and directory, and every `blocked` group carries an actionable remedy. `-v` lists every entry.
+The preview answers three questions before anything is changed (design principle "analyze first", §1.5):
+
+1. **Right target?** Resolved absolute path; contents by size (≤ 12 entries: every entry); newest change of a file (directory times and `.git` internals are ignored); git repos with work that may exist nowhere else; entries owned by other users.
+2. **How much is freed?** Allocated bytes ("on disk"), hard links counted once and only when every name is removed; apparent size only when it differs by > 20 %. Filesystems where deletion frees nothing (CoW snapshots, overlay lower layers) or propagates (network/FUSE) are named (`StorageInfo::delete_note`).
+3. **What stays?** Per target "gone afterwards" / "stays (reason)"; a `stays` line with the remaining space; skipped subtrees are marked "not scanned, size unknown".
+
+Warnings are printed last, next to the prompt. The data is free: `statx` already runs per entry (now also `BLOCKS | MTIME`); on Windows `AllocationSize` and `LastWriteTime` come with the directory listing. Owners and hard-link counts are not collected on Windows (a handle per file).
+
+**Git check.** By default rmshred only *reads* `.git/config`, loose refs and `packed-refs` (≤ 20 repos): no remote, branches whose upstream ref differs or is missing, `refs/stash`. It never runs git by default, because git can execute code configured inside a repository (`core.fsmonitor`, clean filters) — and the trees people delete are often downloaded ones. `--git` adds `git status` (fsmonitor disabled, optional locks off, 3 s timeout per repo) and is refused when elevated.
+
+**Levels.** Default as above. `-v` replaces the contents line with a size tree (children ≥ 2 % of the target, expanded when ≥ 10 %, depth ≤ 4, ≤ 50 lines) and adds largest/newest files, file types and owners. `-vv` prints every entry sorted by path first (closing the pipe, e.g. `| head`, is not an error).
 
 ### 2.3 Execution output
 

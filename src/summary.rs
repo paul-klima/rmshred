@@ -1,16 +1,18 @@
 //! Aggregates a plan for the analysis summary and the plan file (`--plan-out`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::model::{walk, Action, Kind, Node, Plan, SecretReason, SkipReason, Status};
+use crate::model::{
+    walk, Action, Kind, Node, ObjectId, Plan, Root, SecretReason, SkipReason, Status,
+};
 use crate::storage::StorageClass;
-use crate::ui::{human_bytes, Style};
 
-const SAMPLES: usize = 3;
+/// Sample paths kept per group (the default view shows 3, `-v` all).
+const SAMPLES: usize = 10;
 
 /// The predicted outcome of one entry. The integration tests compare this
 /// prediction with what actually happened (design §6 "plan accuracy matrix").
@@ -65,7 +67,42 @@ pub struct Summary {
     /// Secrets deleted without overwriting (`Node::shred_skipped`).
     pub unshredded_secrets: Vec<String>,
     pub unshredded_count: usize,
+
+    // What goes (delete, shred, opaque).
+    pub files: usize,
+    pub dirs: usize,
+    /// Symlinks and special files.
+    pub others: usize,
+    /// Allocated bytes that are freed (hard links counted once, and only if
+    /// all their names are removed).
+    pub freed: u64,
+    /// Apparent size of the removed files.
+    pub freed_apparent: u64,
+    /// Files with other hard links outside the targets: their space stays.
+    pub shared_links: usize,
+    pub shared_link_bytes: u64,
+    /// Storage indexes of everything that is removed.
+    pub delete_storages: BTreeSet<usize>,
+    /// Newest modification among removed entries: (mtime, path).
+    pub newest: Option<(i64, String)>,
+    /// Removed entries modified within [`RECENT_SECS`] before the analysis.
+    pub recent: usize,
+    pub largest_file: Option<(u64, String)>,
+
+    // What stays (blocked, skipped, kept dirs).
+    pub stays: usize,
+    pub stays_disk: u64,
+    /// Skipped directories: their contents were never scanned.
+    pub unscanned_dirs: usize,
+
+    /// Removed entries owned by other users: uid → group.
+    pub foreign: BTreeMap<u32, Group>,
+    /// Analysis time (seconds since the epoch), for relative ages.
+    pub now: i64,
 }
+
+/// "Recently modified" threshold.
+pub const RECENT_SECS: i64 = 10 * 60;
 
 impl Summary {
     pub fn blocked_count(&self) -> usize {
@@ -77,13 +114,70 @@ impl Summary {
     }
 }
 
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub fn summarize(plan: &Plan) -> Summary {
-    let mut s = Summary::default();
-    for root in &plan.roots {
-        let mut rel = PathBuf::new();
-        walk(&root.node, &mut rel, &mut |n, p| add(&mut s, n, p));
-    }
+    summarize_at(plan, now())
+}
+
+pub fn summarize_at(plan: &Plan, now: i64) -> Summary {
+    let mut s = Summary {
+        now,
+        ..Summary::default()
+    };
+    accumulate(&mut s, plan.roots.iter());
     s
+}
+
+/// The same numbers for a single target.
+pub fn summarize_root(root: &Root, now: i64) -> Summary {
+    let mut s = Summary {
+        now,
+        ..Summary::default()
+    };
+    accumulate(&mut s, std::iter::once(root));
+    s
+}
+
+fn accumulate<'a>(s: &mut Summary, roots: impl Iterator<Item = &'a Root>) {
+    // Hard-linked files: id → (names seen in the plan, link count, disk).
+    let mut links: HashMap<ObjectId, (u32, u32, u64)> = HashMap::new();
+    for root in roots {
+        let mut rel = PathBuf::new();
+        walk(&root.node, &mut rel, &mut |n, p| {
+            add(s, n, p);
+            if goes(n) && n.kind == Kind::File && n.nlink > 1 {
+                let e = links.entry(n.id).or_insert((0, n.nlink, n.disk));
+                e.0 += 1;
+            }
+        });
+    }
+    for (seen, nlink, disk) in links.into_values() {
+        if seen >= nlink {
+            s.freed += disk;
+        } else {
+            s.shared_links += seen as usize;
+            s.shared_link_bytes += disk;
+        }
+    }
+}
+
+/// Is the path inside a `.git` directory?
+pub fn in_git_dir(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str() == ".git")
+}
+
+/// Will this entry be removed?
+pub fn goes(n: &Node) -> bool {
+    matches!(
+        category(n),
+        Category::Delete | Category::Shred | Category::Opaque
+    )
 }
 
 fn sample(g: &mut Group, p: &Path) {
@@ -97,6 +191,40 @@ fn add(s: &mut Summary, n: &Node, p: &Path) {
     s.entries += 1;
     s.bytes += n.size;
     let cat = category(n);
+    if goes(n) {
+        match n.kind {
+            Kind::File => s.files += 1,
+            Kind::Dir => s.dirs += 1,
+            Kind::Link | Kind::Special => s.others += 1,
+        }
+        if !(n.kind == Kind::File && n.nlink > 1) {
+            s.freed += n.disk;
+        }
+        s.freed_apparent += n.size;
+        s.delete_storages.insert(n.storage);
+        // Directory times change whenever an entry is added; `.git`
+        // internals change on every git command. Neither says much.
+        if n.kind != Kind::Dir && n.mtime > 0 && !in_git_dir(p) {
+            if s.newest.as_ref().is_none_or(|(t, _)| n.mtime > *t) {
+                s.newest = Some((n.mtime, p.display().to_string()));
+            }
+            if n.mtime >= s.now - RECENT_SECS {
+                s.recent += 1;
+            }
+        }
+        if n.kind == Kind::File && s.largest_file.as_ref().is_none_or(|(b, _)| n.disk > *b) {
+            s.largest_file = Some((n.disk, p.display().to_string()));
+        }
+        if let Some(uid) = n.foreign {
+            sample(s.foreign.entry(uid).or_default(), p);
+        }
+    } else {
+        s.stays += 1;
+        s.stays_disk += n.disk;
+        if n.is_skipped() && n.kind == Kind::Dir {
+            s.unscanned_dirs += 1;
+        }
+    }
     if !n.fixes.is_empty()
         && matches!(
             cat,
@@ -147,177 +275,6 @@ fn add(s: &mut Summary, n: &Node, p: &Path) {
         }
         Category::Kept => s.kept_dirs += 1,
     }
-}
-
-/// Render the analysis summary (design §2.2).
-pub fn render(
-    plan: &Plan,
-    s: &Summary,
-    style: &Style,
-    out: &mut impl Write,
-) -> std::io::Result<()> {
-    let roots: Vec<String> = plan
-        .roots
-        .iter()
-        .map(|r| r.given.display().to_string())
-        .collect();
-    writeln!(
-        out,
-        "{} {} — {} entries, {}",
-        style.bold("Analyzed"),
-        roots.join(", "),
-        s.entries,
-        human_bytes(s.bytes)
-    )?;
-    for (path, err) in &plan.root_errors {
-        writeln!(out, "  {} {}: {err}", style.red("✗"), path.display())?;
-    }
-    writeln!(out)?;
-    let line =
-        |out: &mut dyn Write, label: String, n: usize, rest: String| -> std::io::Result<()> {
-            writeln!(out, "  {label:<16} {n:>8}   {rest}")
-        };
-    line(out, style.green("delete"), s.delete, String::new())?;
-    if s.shred > 0 {
-        let reasons: Vec<String> = s
-            .shred_reasons
-            .iter()
-            .take(6)
-            .map(|(r, c)| {
-                if *c > 1 {
-                    format!("{r} ×{c}")
-                } else {
-                    r.clone()
-                }
-            })
-            .collect();
-        let more = if s.shred_reasons.len() > 6 {
-            ", …"
-        } else {
-            ""
-        };
-        line(
-            out,
-            style.yellow("shred"),
-            s.shred,
-            format!(
-                "{}{more} ({})",
-                reasons.join(", "),
-                human_bytes(s.shred_bytes)
-            ),
-        )?;
-    }
-    if s.fix > 0 {
-        let kinds: Vec<String> = s
-            .fix_kinds
-            .iter()
-            .map(|(k, c)| format!("{k} ×{c}"))
-            .collect();
-        line(out, style.cyan("fix → delete"), s.fix, kinds.join(", "))?;
-    }
-    if s.opaque.count > 0 {
-        line(
-            out,
-            style.cyan("opaque"),
-            s.opaque.count,
-            format!(
-                "unreadable dirs, made readable first; contents unknown: {}",
-                s.opaque.samples.join(", ")
-            ),
-        )?;
-    }
-    if !s.blocked.is_empty() {
-        line(out, style.red("blocked"), s.blocked_count(), String::new())?;
-        let n = s.blocked.len();
-        for (i, (key, g)) in s.blocked.iter().enumerate() {
-            let branch = if i + 1 == n { "└─" } else { "├─" };
-            writeln!(
-                out,
-                "    {branch} {key}: {}  {}",
-                g.count,
-                style.dim(&g.samples.join(", "))
-            )?;
-            writeln!(
-                out,
-                "    {}    → {}",
-                if i + 1 == n { " " } else { "│" },
-                g.remedy
-            )?;
-        }
-    }
-    if !s.skip.is_empty() {
-        let v: Vec<String> = s.skip.iter().map(|(k, c)| format!("{k} ×{c}")).collect();
-        line(out, style.dim("skip"), s.skip.values().sum(), v.join(", "))?;
-    }
-    if s.kept_dirs > 0 {
-        line(
-            out,
-            style.dim("kept dirs"),
-            s.kept_dirs,
-            "contain skipped or blocked entries".into(),
-        )?;
-    }
-    for w in &plan.warnings {
-        writeln!(out, "  {} {w}", style.yellow("⚠"))?;
-    }
-    // Storage warnings for secrets (decision 9).
-    let mut warned = false;
-    for (idx, count) in &s.shred_storage {
-        let info = &plan.storages[*idx];
-        if info.class != StorageClass::Effective {
-            if !warned {
-                writeln!(out)?;
-                warned = true;
-            }
-            writeln!(
-                out,
-                "  {} overwriting {count} file(s) on {} is {}: {}",
-                style.yellow("⚠"),
-                info.description,
-                info.class.label(),
-                info.note.as_deref().unwrap_or("")
-            )?;
-        }
-    }
-    if s.unshredded_count > 0 {
-        writeln!(
-            out,
-            "  {} {} secret(s) deleted WITHOUT overwriting: {}",
-            style.yellow("⚠"),
-            s.unshredded_count,
-            s.unshredded_secrets.join(", ")
-        )?;
-    }
-    Ok(())
-}
-
-/// Verbose listing: one line per entry with its predicted category.
-pub fn render_entries(plan: &Plan, style: &Style, out: &mut impl Write) -> std::io::Result<()> {
-    for root in &plan.roots {
-        let mut rel = PathBuf::new();
-        let mut res = Ok(());
-        walk(&root.node, &mut rel, &mut |n, p| {
-            if res.is_err() {
-                return;
-            }
-            let c = category(n);
-            let tag = match c {
-                Category::Delete => style.green("[delete]"),
-                Category::Shred => style.yellow("[shred]"),
-                Category::Blocked => style.red("[blocked]"),
-                Category::Opaque => style.cyan("[opaque]"),
-                Category::Skip => style.dim("[skip]"),
-                Category::Kept => style.dim("[kept]"),
-            };
-            let extra = match &n.status {
-                Status::Blocked(b) => format!("  ({})", b.key()),
-                _ => String::new(),
-            };
-            res = writeln!(out, "  {tag:<12} {}{extra}", p.display());
-        });
-        res?;
-    }
-    Ok(())
 }
 
 #[derive(Serialize)]
