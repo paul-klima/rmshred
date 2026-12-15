@@ -6,6 +6,9 @@ on:
 
 permissions:
   contents: write
+  # build provenance attestations (Sigstore, verifiable with `gh attestation verify`)
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -71,6 +74,18 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+      - name: SBOM (CycloneDX)
+        run: |
+          cargo cyclonedx --format json
+          f="$(find . -maxdepth 1 -name '*.cdx.json' | head -n1)"
+          mv "$f" "dist/$BIN-${{ needs.verify.outputs.version }}.cdx.json"
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
