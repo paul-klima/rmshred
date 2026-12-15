@@ -4,6 +4,18 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [1.0.3] — 2026-12-15
+
+### Security
+- serde_json 1.0.157: fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
+### Fixed
+- Windows test suite: the junction test built its path with a `/` that cmd's
+  `mklink` read as a switch.
+
+### Removed
+- Unused `thiserror` dependency.
+
 ## [1.0.2] — 2026-12-15
 
 ### Added
