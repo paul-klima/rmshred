@@ -373,7 +373,8 @@ pub fn delete_by_handle(h: &Handle, readonly: bool) -> std::io::Result<()> {
             }
         }
     }
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // BOOLEAN is a u8 since windows-sys 0.101.
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let ok = unsafe {
         SetFileInformationByHandle(
             h.0,
