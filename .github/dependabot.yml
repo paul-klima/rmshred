@@ -12,6 +12,10 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     target-branch: develop
+    ignore:
+      # The ref is a Rust toolchain (`stable`, or the MSRV like `1.88`), not a
+      # version of the action: never bump it.
+      - dependency-name: dtolnay/rust-toolchain
     schedule:
       interval: monthly
     groups:
