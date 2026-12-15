@@ -1,6 +1,6 @@
 [package]
 name = "rmshred"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 authors = ["Paul Klima"]
 description = "Robust rm -rf for Linux and Windows: analyzes first, then deletes; overwrites detected secret files"

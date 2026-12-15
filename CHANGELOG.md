@@ -4,6 +4,8 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [1.0.4] — 2026-12-15
+
 ### Changed
 - windows-sys 0.101 (`BOOLEAN` fields are `u8` now); all other dependencies and GitHub Actions updated.
 
