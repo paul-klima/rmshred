@@ -4,6 +4,15 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-15
+
+### Added
+- Prebuilt binaries for Linux (static, musl) and Windows on GitHub releases.
+- CI on GitHub Actions: `make check` on Linux and the test suite on a real Windows runner.
+
+### Changed
+- Branching and releases follow git-flow (`docs/git-workflow.md`).
+
 ## [1.0.0] — 2026-11-12
 
 Released without the beta/rc gates of `docs/git-workflow.md`: the Windows backend has only been cross-compiled, never executed on Windows, and `[e] elevate` has only been tested with a stand-in for sudo. Treat Windows as untested.
