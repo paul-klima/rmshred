@@ -1,10 +1,11 @@
 [package]
 name = "rmshred"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["Paul Klima"]
 description = "Robust rm -rf for Linux and Windows: analyzes first, then deletes; overwrites detected secret files"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/paul-klima/rmshred"
 readme = "README.md"
 keywords = ["rm", "delete", "shred", "secure-delete", "cli"]
 categories = ["command-line-utilities", "filesystem"]
