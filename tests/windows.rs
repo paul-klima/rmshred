@@ -46,6 +46,8 @@ fn set_readonly(p: &Path) {
     fs::set_permissions(p, perm).unwrap();
 }
 
+// Build `link` with `Path::join` per component: cmd parses a `/` inside an
+// argument (`...\d/j`) as a switch, and mklink then fails.
 fn junction(link: &Path, target: &Path) -> bool {
     Command::new("cmd")
         .args(["/C", "mklink", "/J"])
@@ -82,7 +84,10 @@ fn junction_to_outside_removes_only_the_link() {
     let t = tempfile::tempdir().unwrap();
     write(&t.path().join("outside/keep.txt"), "KEEP");
     fs::create_dir(t.path().join("d")).unwrap();
-    assert!(junction(&t.path().join("d/j"), &t.path().join("outside")));
+    assert!(junction(
+        &t.path().join("d").join("j"),
+        &t.path().join("outside")
+    ));
     let o = run(t.path(), &["-y", "d"]);
     assert_eq!(code(&o), 0, "{}", out(&o));
     assert!(!t.path().join("d").exists());
