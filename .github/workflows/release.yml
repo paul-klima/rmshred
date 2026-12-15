@@ -22,7 +22,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: v
         run: |
           tag="${GITHUB_REF_NAME#v}"
@@ -44,7 +44,7 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc,    ext: ".exe", archive: zip }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -59,7 +59,7 @@ jobs:
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/$BIN${{ matrix.ext }}" README.md CHANGELOG.md LICENSE-* "$name/"
           if [ "${{ matrix.archive }}" = zip ]; then 7z a -bd "$name.zip" "$name" >/dev/null; else tar czf "$name.tar.gz" "$name"; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: ${{ env.BIN }}-*.${{ matrix.archive }}
@@ -69,8 +69,8 @@ jobs:
     needs: [verify, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -83,7 +83,7 @@ jobs:
           f="$(find . -maxdepth 1 -name '*.cdx.json' | head -n1)"
           mv "$f" "dist/$BIN-${{ needs.verify.outputs.version }}.cdx.json"
       - name: Build provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist/*"
       - name: Create release

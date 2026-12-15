@@ -95,7 +95,7 @@ fn media(path: &Path) -> Media {
     };
     if ok == 0 || bytes < size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32 {
         Media::Unknown
-    } else if d.IncursSeekPenalty {
+    } else if d.IncursSeekPenalty != 0 {
         Media::Hdd
     } else {
         Media::Ssd
