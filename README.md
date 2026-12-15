@@ -143,6 +143,12 @@ paths = ["/data/archive"]                 # refuse these and their ancestors
 patterns = ["*.keep"]
 ```
 
+## Installation
+
+Download a prebuilt binary for Linux (static) or Windows from the
+[releases page](https://github.com/paul-klima/rmshred/releases/latest),
+or build it yourself:
+
 ## Building
 
 Requires a recent stable Rust toolchain.
@@ -157,7 +163,7 @@ All `make` targets run cargo with `nice -n 10`.
 ## Documentation
 
 - [Design](docs/design.md) — goals, design, decisions
-- [Git workflow & releases](docs/git-workflow.md)
+- [Git workflow & releases](docs/git-workflow.md) — git-flow branching, CI, release procedure
 
 ## License
 
