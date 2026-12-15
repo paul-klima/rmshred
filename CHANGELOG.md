@@ -4,6 +4,15 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [1.0.2] — 2026-12-15
+
+### Added
+- Releases ship a CycloneDX SBOM (`*.cdx.json`) and a build provenance
+  attestation for every asset (`gh attestation verify <file> --repo paul-klima/rmshred`).
+- `cargo audit` gates CI and runs weekly; Dependabot keeps dependencies and
+  GitHub Actions up to date.
+- `SECURITY.md` with private vulnerability reporting.
+
 ## [1.0.1] — 2026-12-15
 
 ### Added
