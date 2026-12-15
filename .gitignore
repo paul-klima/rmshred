@@ -4,3 +4,4 @@ target/
 
 # Local tool configuration
 .claude/
+.axtesys/
